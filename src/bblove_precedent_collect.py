@@ -25,12 +25,20 @@ import time
 import tempfile
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
-from bblove_law_all import Client, save, stamp, today
+from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
+                            collector_daily_calls, finish_daily_calls, save, stamp, today)
 from bblove_quality import credential_markers
 from bblove_precedent_scope import tax_reasons
 from bblove_storage import digest, strict_json
 from bblove_tax_p3_editions import page_text
 from bblove_v107_pilot import check_date, records, sanitized, text
+
+PRECEDENT_DAILY_LIMITS = (300, 100, 300, 3000, 3000, 3000, 3000)
+
+
+def precedent_daily_ceiling(day):
+    return PRECEDENT_DAILY_LIMITS[day.weekday()]
+
 
 DEFAULT_TARGETS = ('prec', 'ntsCgmExpc', 'ttSpecialDecc')
 TARGETS = DEFAULT_TARGETS + ('decc',)
@@ -64,8 +72,8 @@ ERROR_CODES = frozenset(('RECONCILE_REQUIRES_FINISHED_BASE', 'CATALOG_ROOT_INVAL
     'INTERPRETATION_URL_INVALID', 'INTERPRETATION_URL_MISSING',
     'TRIBUNAL_NUMBER_INVALID', 'TRIBUNAL_METADATA_MISSING',
     'TRIBUNAL_URL_INVALID', 'TRIBUNAL_URL_MISSING',
-    'CREDENTIAL_BEARING_SUMMARY', 'COLLECTION_BUDGET_EXHAUSTED', 'REQUEST_FAILED_AFTER_RETRIES',
-    'DATE_IN_FUTURE', 'DETAIL_NOT_FOUND', 'SOURCE_NOT_COLLECTED', 'CACHE_KIND_INVALID'))
+    'CREDENTIAL_BEARING_SUMMARY', 'REQUEST_FAILED_AFTER_RETRIES',
+    'DATE_IN_FUTURE', 'DETAIL_NOT_FOUND', 'SOURCE_NOT_COLLECTED', 'CACHE_KIND_INVALID')) | BUDGET_REASONS
 # Permanent for this source snapshot; use retry_failed='all' after a source correction.
 # DATE_IN_FUTURE is deliberately excluded: the date gate can open on a later day.
 PERMANENT_FAILURES = frozenset({
@@ -553,6 +561,13 @@ def verify_cache(out, manifest):
         raise ValueError('CACHE_CATALOG_DOCUMENT_MISMATCH')
 
 
+def release_documents(documents):
+    """Keep failed document metadata while excluding its unvalidated detail receipt."""
+    return [entry if entry['status'] == 'SUCCESS' else
+            {key: value for key, value in entry.items() if key not in ('path', 'sha256')}
+            for entry in documents]
+
+
 def save_manifest(path, value):
     """Compact atomic write: the manifest holds every listed row (hundreds of MB)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -684,11 +699,11 @@ def recover_transient(client, out, manifest, date, check_budget, checkpoint, lim
                 entry.pop('frozen', None)
                 recovery['successes'] += 1
                 manifest['date'] = date
-            except CollectionPaused:
+            except (CollectionPaused, DailyLedgerError):
                 raise
             except Exception as exc:
-                if str(exc) == 'COLLECTION_BUDGET_EXHAUSTED':
-                    raise CollectionPaused('TIME_BUDGET') from None
+                if str(exc) in BUDGET_REASONS:
+                    raise CollectionPaused(DAILY_CALL_CAP if str(exc) == DAILY_CALL_CAP else 'TIME_BUDGET') from None
                 entry['attempts'] = entry.get('attempts', 0) + 1
                 if entry['attempts'] >= MAX_TRANSIENT_ATTEMPTS:
                     entry['frozen'] = True
@@ -736,6 +751,7 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
         entry['refresh_attempt_date'] = date
         checkpoint(force=True)  # Reserve before the request, including failed/interrupted requests.
         candidate = dict(entry, row=entry['refresh_row'], kind=default_kind(entry['refresh_row'], entry['target']))
+        calls_before = client.calls
         try:
             if candidate['kind'] == 'skipped':
                 raise ValueError('REFRESH_SOURCE_UNSUPPORTED')
@@ -756,9 +772,14 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
             checkpoint(force=True)
             if old_path and old_path != path:
                 (out / old_path).unlink(missing_ok=True)
-        except CollectionPaused:
+        except (CollectionPaused, DailyLedgerError):
             raise
-        except Exception:
+        except Exception as exc:
+            if str(exc) in BUDGET_REASONS:
+                if client.calls == calls_before:
+                    entry.pop('refresh_attempt_date')
+                    ledger['attempts'] -= 1
+                raise CollectionPaused(DAILY_CALL_CAP if str(exc) == DAILY_CALL_CAP else 'TIME_BUDGET') from None
             entry['refresh_error'] = 'REFRESH_VALIDATION_OR_REQUEST_FAILED'
             checkpoint(force=True)
 
@@ -1002,18 +1023,18 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                 entry.pop('reason', None)
                 if account:
                     account(entry, result)
-            except CollectionPaused:
+            except (CollectionPaused, DailyLedgerError):
                 raise
             except Exception as exc:
                 # Fixed/allowlisted codes only: never transport exception strings.
                 code = str(exc)
                 reason = code if code in ERROR_CODES else 'DETAIL_VALIDATION_OR_REQUEST_FAILED'
                 entry.update(status='FAILED', reason=reason)
-                if reason == 'COLLECTION_BUDGET_EXHAUSTED':
+                if reason in BUDGET_REASONS:
                     entry.update(status='PENDING')
                     entry.pop('reason', None)
-                    if stop:
-                        raise CollectionPaused('TIME_BUDGET') from None
+                    if stop or reason == DAILY_CALL_CAP:
+                        raise CollectionPaused(DAILY_CALL_CAP if reason == DAILY_CALL_CAP else 'TIME_BUDGET') from None
                     break
             checkpoint_now()
         if (manifest.get('summary_empty_migrated') and not manifest.get('summary_empty_completed_date')
@@ -1030,9 +1051,13 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                         else 'INCOMPLETE', updated_at=stamp(), api_calls=client.calls)
         checkpoint_now(force=True)
         return manifest['status'] == 'COMPLETE'
+    except DailyLedgerError:
+        checkpoint_now(force=True)
+        raise
     except Exception as exc:
-        if isinstance(exc, CollectionPaused) or (stop and str(exc) == 'COLLECTION_BUDGET_EXHAUSTED'):
-            manifest.update(status='INCOMPLETE', stop_reason=str(exc) if isinstance(exc, CollectionPaused) else 'TIME_BUDGET',
+        if isinstance(exc, CollectionPaused) or str(exc) == DAILY_CALL_CAP or (stop and str(exc) in BUDGET_REASONS):
+            reason = str(exc) if isinstance(exc, CollectionPaused) or str(exc) == DAILY_CALL_CAP else 'TIME_BUDGET'
+            manifest.update(status='INCOMPLETE', stop_reason=reason,
                             updated_at=stamp(), api_calls=client.calls)
             checkpoint_now(force=True)
             return not any(e['status'] == 'FAILED' for e in manifest['documents'])
@@ -1168,11 +1193,11 @@ def collect_fulltext(client_factory, summary_out, out, deadline, date, clock=tim
                     sizes = (sizes+[len(raw)])[-100:]
                     if len(sizes)==100 and sum(sizes)/100>FULLTEXT_WARNING_BYTES:
                         print('::warning title=Fulltext size::FULLTEXT_MOVING_AVERAGE_EXCEEDED')
-            except CollectionPaused:
+            except (CollectionPaused, DailyLedgerError):
                 raise
             except Exception as exc:
-                if str(exc)=='COLLECTION_BUDGET_EXHAUSTED':
-                    raise CollectionPaused('TIME_BUDGET') from None
+                if str(exc) in BUDGET_REASONS:
+                    raise CollectionPaused(DAILY_CALL_CAP if str(exc) == DAILY_CALL_CAP else 'TIME_BUDGET') from None
                 manifest['status']='INCOMPLETE'
                 manifest['documents'][sid]=dict(old,status='FAILED',checked_date=date,attempts=old.get('attempts',0)+1,
                     reason='FULLTEXT_FETCH_OR_VALIDATION_FAILED', bytes=old.get('bytes',0),prev_bytes=old.get('prev_bytes',0),
@@ -1208,18 +1233,31 @@ def main():
         print('FULLTEXT_ARGUMENT_INVALID')
         return 1
     deadline = time.monotonic() + (15600 if args.fulltext else 18000)
-    ok = collect(Client(credential), args.out, today(), args.scope)
-    if args.fulltext and ok:
+    try:
+        daily = collector_daily_calls(args.out, 'prec', precedent_daily_ceiling, 'PRECEDENT_DAILY_CALLS')
+        ok = collect(Client(credential, daily=daily), args.out, today(), args.scope)
+    except (DailyLedgerError, ValueError):
+        print('PRECEDENT_COLLECTION_SETUP_OR_LEDGER_FAILED')
+        return 1
+    if args.fulltext and ok and not daily.stopped:
         try:
             remaining = min(args.fulltext_max_seconds, deadline-time.monotonic()-1800)
             if remaining > 35:
-                collect_fulltext(lambda seconds: Client(credential, seconds=seconds), args.out,
+                collect_fulltext(lambda seconds: Client(credential, seconds=seconds, daily=daily), args.out,
                                  Path('auto/fulltext-collection'), deadline-1800, today(),
                                  max_seconds=remaining, budget=int(os.environ.get('FULLTEXT_BUDGET_BYTES', '8000000000')))
+        except DailyLedgerError:
+            print('PRECEDENT_COLLECTION_LEDGER_FAILED')
+            return 1
         except Exception:
             print('::warning::FULLTEXT_COLLECTION_FAILED')
-    print('COLLECTION_COMPLETE' if ok else 'COLLECTION_INCOMPLETE')
-    return 0 if ok else 1
+    try:
+        finish_daily_calls(daily)
+    except DailyLedgerError:
+        print('PRECEDENT_COLLECTION_LEDGER_FAILED')
+        return 1
+    print('COLLECTION_COMPLETE' if ok and not daily.stopped else 'COLLECTION_INCOMPLETE')
+    return 0 if ok or daily.stopped else 1
 
 
 if __name__ == '__main__':

@@ -24,8 +24,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from bblove_law_all import Client, today  # noqa: E402
-from bblove_precedent_collect import collect, save_manifest, verify_cache, PERMANENT_FAILURES, collect_fulltext  # noqa: E402
+from bblove_law_all import (Client, DAILY_CALL_CAP, DailyLedgerError, collector_daily_calls,
+                            finish_daily_calls, today)  # noqa: E402
+from bblove_precedent_collect import (PERMANENT_FAILURES, collect, collect_fulltext, precedent_daily_ceiling,
+                                      release_documents, save_manifest, verify_cache)  # noqa: E402
 
 MIN_SLICE = 120  # do not start a new Client with less than two minutes left
 # The live catalog can change while it is being paged (new decisions are listed first by default).
@@ -39,7 +41,10 @@ def outcome(out):
     path = Path(out) / 'manifest.json'
     if not path.exists():
         return 'FAILED'
-    m = json.loads(path.read_text(encoding='utf-8'))
+    return manifest_outcome(json.loads(path.read_text(encoding='utf-8')))
+
+
+def manifest_outcome(m):
     docs = m.get('documents', [])
     catalogs_done = bool(m.get('catalogs')) and all(c.get('complete') for c in m['catalogs'].values())
     if m.get('incremental') and not m['incremental'].get('complete'):
@@ -126,11 +131,15 @@ def run(out, scope, total_seconds, client_factory, clock=time.monotonic, collect
                 print(f'CATALOG_RESET {reason} ({resets}/{MAX_RESETS})')
                 continue
             return 'FAILED'
-        if reconcile:
-            m = json.loads((out / 'manifest.json').read_text())
-            if m.get('incremental', {}).get('reconciled'):
-                return 'RECONCILED'
-        state = outcome(out)
+        manifest_path = out / 'manifest.json'
+        if not manifest_path.exists():
+            return 'FAILED'
+        m = json.loads(manifest_path.read_text(encoding='utf-8'))
+        if m.get('stop_reason') == DAILY_CALL_CAP:
+            return 'PAUSED'
+        if reconcile and m.get('incremental', {}).get('reconciled'):
+            return 'RECONCILED'
+        state = manifest_outcome(m)
         if state != 'PAUSED':
             return state
 
@@ -172,7 +181,7 @@ def export_complete(out, dest):
         shutil.rmtree(export)
     export.mkdir(parents=True)
     pages = [p for p in m.get('pages', []) if p.get('target') in keep]
-    docs = [d for d in m.get('documents', []) if d.get('target') in keep]
+    docs = release_documents(d for d in m.get('documents', []) if d.get('target') in keep)
     for item in pages + docs:
         if 'sha256' not in item:
             continue
@@ -297,6 +306,8 @@ def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, m
             if path.exists():
                 m = json.loads(path.read_text())
                 new = m.get('incremental', {}).get('new_documents', len(m['documents']))
+    except DailyLedgerError:
+        raise
     except Exception:
         state = 'FAILED'
         print('::warning::COMMITTEE_COLLECTION_FAILED')
@@ -316,6 +327,8 @@ def run_fulltext(state, args, deadline, factory, clock=time.monotonic):
                                       max_seconds=remaining,budget=int(os.environ.get('FULLTEXT_BUDGET_BYTES','8000000000')))
             delta = json.loads((args.fulltext_out.parent/'fulltext-delta/fulltext-delta/fulltext-delta-manifest.json').read_text())
             if delta['status']=='READY': count=len(delta['documents'])+len(delta['withdrawn'])
+    except DailyLedgerError:
+        raise
     except Exception:
         outcome='FAILED'
         print('::warning::FULLTEXT_COLLECTION_FAILED')
@@ -395,9 +408,29 @@ def main():
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as fh:
             fh.write(f'reconcile_mode={str(reconcile).lower()}\n')
-    state = run(args.out, args.scope, seconds,
-                lambda remaining: Client(credential, seconds=remaining, interval=max(1.0, args.interval)), min_days=args.min_days, reconcile=reconcile)
-    write_outputs(state)
+    try:
+        daily = collector_daily_calls(args.out, 'prec', precedent_daily_ceiling, 'PRECEDENT_DAILY_CALLS')
+    except (ValueError, DailyLedgerError) as exc:
+        print(str(exc))
+        write_outputs('FAILED')
+        return 1
+
+    def factory(remaining):
+        return Client(credential, seconds=remaining, interval=max(1.0, args.interval), daily=daily)
+
+    try:
+        state = run(args.out, args.scope, seconds, factory, min_days=args.min_days, reconcile=reconcile)
+        write_outputs(state)
+        if not reconcile:
+            if args.committee:
+                run_committee(state, args.committee_out, deadline, factory, min_days=args.min_days)
+            if args.fulltext:
+                run_fulltext('PAUSED' if daily.stopped else state, args, deadline, factory)
+        finish_daily_calls(daily)
+    except DailyLedgerError as exc:
+        print(str(exc))
+        write_outputs('FAILED')
+        return 1
     if reconcile:
         report = summary(args.out)
         if os.environ.get('GITHUB_STEP_SUMMARY'):
@@ -405,12 +438,6 @@ def main():
                 fh.write('\n### Catalog reconciliation\n```json\n' + json.dumps(report.get('reconciliation'), ensure_ascii=False) + '\n```\n')
         print(json.dumps({'outcome': state, **report}, ensure_ascii=False))
         return 1 if state == 'FAILED' else 0
-    if args.committee:
-        run_committee(state, args.committee_out, deadline,
-                      lambda remaining: Client(credential, seconds=remaining, interval=max(1.0, args.interval)),
-                      min_days=args.min_days)
-    if args.fulltext:
-        run_fulltext(state,args,deadline,lambda remaining: Client(credential, seconds=remaining, interval=max(1.0,args.interval)))
     print(json.dumps({'outcome': state, **summary(args.out)}, ensure_ascii=False))
     return 1 if state == 'FAILED' else 0
 

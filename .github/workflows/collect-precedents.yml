@@ -94,6 +94,7 @@ jobs:
         timeout-minutes: 320
         env:
           WEEKLY_RECONCILE: ${{ github.event_name == 'schedule' }}
+          PRECEDENT_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
           FULLTEXT_READY: ${{ steps.ft_recover.outcome }}
           # Only this step goes through the exit node; empty means direct.
