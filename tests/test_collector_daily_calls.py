@@ -1,5 +1,7 @@
 """Offline admission tests for the precedent and administrative-rule entry points."""
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+from io import StringIO
 from itertools import count
 import json
 import os
@@ -206,4 +208,21 @@ class CollectorDailyCalls(unittest.TestCase):
                 with patch.object(daily.remote, 'api', side_effect=[refs, reserved]):
                     with self.assertRaisesRegex(law.PilotBlocked, '^DAILY_CALL_CAP$'):
                         client.get('lawSearch.do', {'target': 'prec'})
+                transport.assert_not_called()
+
+    def test_hosted_cli_without_remote_ledger_stops_before_collection(self):
+        env = {'GITHUB_ACTIONS': 'true', 'LAW_OC': 'synthetic-credential',
+               'GITHUB_REPOSITORY': 'example/fixture', 'GITHUB_SHA': '0' * 40}
+        for module, command, collect_name in ((A, ['collect', '--partial-ok'], 'collect'),
+                                              (precedents, ['--committee', '--fulltext'], 'run')):
+            with (self.subTest(collector=module.__name__), patch.dict(os.environ, env, clear=True),
+                  patch.object(sys, 'argv', ['collector', *command, '--out', str(self.out)]),
+                  patch.object(module, collect_name) as collect,
+                  patch.object(module, 'Client') as client,
+                  patch.object(law, 'measured_transport') as transport,
+                  redirect_stdout(StringIO()) as output):
+                self.assertEqual(module.main(), 1)
+                self.assertIn('DAILY_CALL_REMOTE_LEDGER_REQUIRED', output.getvalue())
+                collect.assert_not_called()
+                client.assert_not_called()
                 transport.assert_not_called()

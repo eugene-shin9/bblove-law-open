@@ -11,6 +11,7 @@
 7. 법제처 호출 간격·동시성 제한은 줄이지 않는다.
 8. 변경은 브랜치·PR로 한다. main 직접 커밋 금지.
 9. 법제처 요청은 `.github/actions/law-egress`를 거친다. 수집 단계에만 `HTTPS_PROXY`를 주고, Tailscale 설정(`TS_*`)은 main 한정 수동·예약 워크플로에서만 쓴다. tailnet 정보(노드 이름·주소·상태 출력)는 로그에 남기지 않는다.
+10. PR 전 시험은 GITHUB_ACTIONS=true python3 -m unittest discover -s tests -p 'test_*.py'로도 한 번 돌린다(Actions 전용 분기).
 
 ## Review guidelines
 

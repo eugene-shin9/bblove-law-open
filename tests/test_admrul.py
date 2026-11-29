@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from remote_ledger_fixture import fake_remote_ledger
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 import bblove_admrul as A
@@ -445,12 +447,14 @@ class AdminRules(unittest.TestCase):
 
 
     def test_cli_partial_only_for_budget_and_step_output(self):
-        with patch.dict(os.environ,{'LAW_OC':'fixture-credential-only','GITHUB_OUTPUT':str(self.root/'output')}), \
+        env = {'LAW_OC': 'fixture-credential-only', 'GITHUB_OUTPUT': str(self.root / 'output'),
+               'GITHUB_STEP_SUMMARY': str(self.root / 'summary')}
+        with fake_remote_ledger('ADMRUL_DAILY_CALLS'), patch.dict(os.environ, env), \
              patch.object(sys,'argv',['admrul','collect','--out',str(self.raw),'--partial-ok']), \
              patch.object(A,'Client',return_value=Fake(stop_after=2)):
             self.assertEqual(A.main(),0)
         self.assertTrue((self.root/'output').read_text().endswith('complete=false\n'))
-        with patch.dict(os.environ,{'LAW_OC':'fixture-credential-only','GITHUB_OUTPUT':str(self.root/'output')}), \
+        with fake_remote_ledger('ADMRUL_DAILY_CALLS'), patch.dict(os.environ, env), \
              patch.object(sys,'argv',['admrul','collect','--out',str(self.raw),'--partial-ok']), \
              patch.object(A,'Client',return_value=Fake()):
             self.assertEqual(A.main(),0)
@@ -459,7 +463,7 @@ class AdminRules(unittest.TestCase):
             def get(self,*args,**kwargs):
                 self.calls+=1
                 raise RuntimeError('https://test.invalid/?OC=fixture-credential-only')
-        with patch.dict(os.environ,{'LAW_OC':'fixture-credential-only','GITHUB_OUTPUT':str(self.root/'output')}), \
+        with fake_remote_ledger('ADMRUL_DAILY_CALLS'), patch.dict(os.environ, env), \
              patch.object(sys,'argv',['admrul','collect','--out',str(self.root/'failed'),'--partial-ok']), \
              patch.object(A,'Client',return_value=BrokenCatalog()):
             self.assertEqual(A.main(),1)
