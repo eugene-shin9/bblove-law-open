@@ -60,6 +60,7 @@ jobs:
         id: collect
         timeout-minutes: 60
         env:
+          ADMRUL_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
           # Only this step goes through the exit node; empty means direct.
           HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
@@ -83,7 +84,7 @@ jobs:
           python src/bblove_admrul.py verify --dest admrul-assets
           mkdir -p release
           (cd admrul-assets && zip -q -r ../release/admrul_assets.zip admrul)
-          (cd auto && zip -q -r ../release/admrul-raw.zip admrul)
+          (cd auto && zip -q -r ../release/admrul-raw.zip admrul -x 'admrul/daily-calls-admrul.json*')
           cp auto/admrul/manifest.json release/admrul-manifest.json
           cp auto/admrul/collection-failures.json release/admrul-failures.json 2>/dev/null || echo '[]' > release/admrul-failures.json
           python -I scripts/release_info.py --release release --manifest auto/admrul/manifest.json --kind admrul

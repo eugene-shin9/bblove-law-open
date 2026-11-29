@@ -7,6 +7,7 @@ This command does not publish or attest anything by itself.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +30,32 @@ def release_tag(kind, day, partial=False, run_id=None, run_attempt=None):
             raise ValueError('RELEASE_ARGUMENT_INVALID')
         return f'prec-fulltext-{day}-r{run_id}-a{run_attempt}'
     return KINDS[kind][2] + day + ('-partial' if partial else '')
+
+
+def stage_summary(source, stage, data):
+    from bblove_precedent_collect import release_documents, save_manifest, verify_cache
+
+    rejected = {entry['path'] for entry in data['documents']
+                if entry['status'] != 'SUCCESS' and 'path' in entry}
+    data['documents'] = release_documents(data['documents'])
+
+    def ignore(folder, names):
+        relative = Path(folder).relative_to(source)
+        return {name for name in names if str(relative / name) in rejected or
+                (relative == Path('.') and (name == 'manifest.json' or
+                 name.startswith('daily-calls-prec.json')))}
+
+    def link_or_copy(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    shutil.copytree(source, stage, ignore=ignore, copy_function=link_or_copy)
+    if any((stage / path).is_file() for path in rejected):
+        raise ValueError('RELEASE_UNVALIDATED_SUMMARY')
+    save_manifest(stage / 'manifest.json', data)
+    verify_cache(stage, data)
 
 
 def package(source, dest, kind, part_bytes=PART_BYTES):
@@ -58,36 +85,44 @@ def package(source, dest, kind, part_bytes=PART_BYTES):
                 raise ValueError('RELEASE_SNAPSHOT_INVALID')
     if any(p.is_symlink() for p in source.rglob('*')):
         raise ValueError('RELEASE_SYMLINK')
-    dest.mkdir(parents=True)
-    with tempfile.TemporaryFile() as stream:
-        subprocess.run(['tar', '-C', str(source.parent), '-czf', '-', folder], stdout=stream, check=True)
-        stream.seek(0)
-        index = 0
-        while True:
-            chunk = stream.read(min(part_bytes, 1024 * 1024))
-            if not chunk:
-                break
-            with (dest / f'{folder}.tar.gz.part-{index:02d}').open('wb') as output:
-                output.write(chunk)
-                left = part_bytes - len(chunk)
-                while left:
-                    chunk = stream.read(min(left, 1024 * 1024))
-                    if not chunk:
-                        break
+    with tempfile.TemporaryDirectory() as work:
+        if kind == 'precedent-summary-raw':
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+            staged = Path(work) / folder
+            stage_summary(source, staged, data)
+            source = staged
+            manifest = source / manifest_name
+        dest.mkdir(parents=True)
+        with tempfile.TemporaryFile() as stream:
+            subprocess.run(['tar', '-C', str(source.parent), '--exclude=*/daily-calls-prec.json*',
+                                '-czf', '-', folder], stdout=stream, check=True)
+            stream.seek(0)
+            index = 0
+            while True:
+                chunk = stream.read(min(part_bytes, 1024 * 1024))
+                if not chunk:
+                    break
+                with (dest / f'{folder}.tar.gz.part-{index:02d}').open('wb') as output:
                     output.write(chunk)
-                    left -= len(chunk)
-            index += 1
-    shutil.copyfile(manifest, dest / ('precedent-manifest.json' if kind == 'precedent-summary-raw' else manifest_name))
-    if kind == 'precedent-summary-raw':
-        from collect_precedents import summary
-        (dest / 'precedent-summary.json').write_text(json.dumps(summary(source), ensure_ascii=False, indent=2))
-    if kind == 'precedent-fulltext-raw':
-        shutil.copyfile(source/'fulltext-manifest.json', dest/'fulltext-manifest.json')
-    info = build(dest, manifest, kind)
-    if kind == 'precedent-fulltext-raw':
-        info.update(format_version=2, delta=True, sequence=data['sequence'], previous_tag=data['previous_tag'])
-    (dest / 'release-info.json').write_text(json.dumps(info, ensure_ascii=False, indent=2)+'\n')
-    (dest / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(dest.iterdir()) if p.is_file()))
+                    left = part_bytes - len(chunk)
+                    while left:
+                        chunk = stream.read(min(left, 1024 * 1024))
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        left -= len(chunk)
+                index += 1
+        shutil.copyfile(manifest, dest / ('precedent-manifest.json' if kind == 'precedent-summary-raw' else manifest_name))
+        if kind == 'precedent-summary-raw':
+            from collect_precedents import summary
+            (dest / 'precedent-summary.json').write_text(json.dumps(summary(source), ensure_ascii=False, indent=2))
+        if kind == 'precedent-fulltext-raw':
+            shutil.copyfile(source/'fulltext-manifest.json', dest/'fulltext-manifest.json')
+        info = build(dest, manifest, kind)
+        if kind == 'precedent-fulltext-raw':
+            info.update(format_version=2, delta=True, sequence=data['sequence'], previous_tag=data['previous_tag'])
+        (dest / 'release-info.json').write_text(json.dumps(info, ensure_ascii=False, indent=2)+'\n')
+        (dest / 'SHA256SUMS').write_text(''.join(f'{sha256(p)}  {p.name}\n' for p in sorted(dest.iterdir()) if p.is_file()))
 
 
 def main():
