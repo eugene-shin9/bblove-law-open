@@ -11,6 +11,7 @@ import urllib.error
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
+from remote_ledger_fixture import FakeTagAPI
 from test_collection_finish import response
 from test_full_law_collection import DATE, DOC, ROW, ROOT
 
@@ -231,21 +232,7 @@ class TestDailyCalls(unittest.TestCase):
         self.assertEqual(summary.read_text(), '이어받을 것 없음\n')
 
     def test_runner_loss_and_normal_settlement(self):
-        tags = {}
-        ref = None
-
-        def api(method, path, payload=None):
-            nonlocal ref
-            if method == 'GET' and path.startswith('matching-refs/'):
-                return [{'ref': f'refs/tags/{law.GitHubDailyCalls.TAG}', 'object': {'sha': ref}}] if ref else []
-            if method == 'GET':
-                return tags[path.removeprefix('tags/')]
-            if path == 'tags':
-                sha = str(len(tags) + 1)
-                tags[sha] = payload
-                return {'sha': sha}
-            ref = payload['sha']
-            return {'object': {'sha': ref}}
+        api = FakeTagAPI()
 
         def new_runner(out):
             remote = law.GitHubDailyCalls('fixture/repo', 'fixture-commit', 'fixture-token')

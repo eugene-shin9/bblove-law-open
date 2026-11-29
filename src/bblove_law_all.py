@@ -81,11 +81,15 @@ def daily_limit(value):
     return int(value)
 
 
-def ledger_usage(record, day):
+def law_daily_ceiling(day):
+    return DAILY_CALL_LIMIT
+
+
+def ledger_usage(record, day, ceiling=law_daily_ceiling):
     date = calendar_date.fromisoformat(record['date'])
     calls = record['calls']
     if (set(record) != {'date', 'calls'} or record['date'] != date.isoformat() or date > day
-            or type(calls) is not int or not 0 <= calls <= DAILY_CALL_LIMIT):
+            or type(calls) is not int or not 0 <= calls <= ceiling(date)):
         raise ValueError('DAILY_CALL_LEDGER_INVALID')
     return calls if date == day else 0
 
@@ -95,8 +99,9 @@ class DailyLedgerError(RuntimeError):
 
 
 class DailyCalls:
-    def __init__(self, out, limit, remote=None):
-        self.path = out / DAILY_LEDGER
+    def __init__(self, out, limit, remote=None, *, filename=DAILY_LEDGER, ceiling=law_daily_ceiling):
+        self.path = out / filename
+        self.ceiling = ceiling
         self.limit = limit
         self.remote = remote
         self.stopped = False
@@ -122,11 +127,12 @@ class DailyCalls:
         except FileNotFoundError:
             return 0
         try:
-            return ledger_usage(strict_json(raw), day)
+            return ledger_usage(strict_json(raw), day, self.ceiling)
         except (ValueError, TypeError, KeyError, OverflowError):
             # Fail closed all day, including if the cap is raised on a subsequent run.
-            self.write(day, DAILY_CALL_LIMIT, fd)
-            return DAILY_CALL_LIMIT
+            limit = self.ceiling(day)
+            self.write(day, limit, fd)
+            return limit
 
     def write(self, day, calls, fd):
         tmp = self.path.with_suffix('.json.tmp')
@@ -138,18 +144,23 @@ class DailyCalls:
         tmp.replace(self.path)
         os.fsync(fd)
 
+    def limit_on(self, day):
+        return self.limit(day) if callable(self.limit) else self.limit
+
     def reserve(self, needed=1, *, consume=False):
         with self.locked() as fd:
             while True:
                 day = now().date()
                 used = self.used(day, fd)
-                if self.remote and self.limit - used >= needed:
-                    persisted = self.remote.reserve(day, used, self.limit, needed)
+                limit = self.limit_on(day)
+                if self.remote and limit - used >= needed:
+                    persisted = self.remote.reserve(day, used, limit, needed)
                     if persisted > used:
                         self.write(day, persisted, fd)
                         used = persisted
-                if self.limit - used < needed:
+                if limit - used < needed:
                     self.stopped = True
+                    self.stopped_day = day
                     raise PilotBlocked(DAILY_CALL_CAP)
                 if not consume:
                     return
@@ -169,7 +180,9 @@ class GitHubDailyCalls:
     """Keep the reservation across hosted runners even if a checkpoint cannot be saved."""
     TAG = 'collector-daily-calls'
 
-    def __init__(self, repository, commit, token):
+    def __init__(self, repository, commit, token, *, tag=TAG, ceiling=law_daily_ceiling):
+        self.TAG = tag
+        self.ceiling = ceiling
         self.repository = repository
         self.commit = commit
         self.token = token
@@ -203,7 +216,7 @@ class GitHubDailyCalls:
                 return None, 0
             sha = ref['object']['sha']
             obj = self.api('GET', f'tags/{sha}')
-            return sha, ledger_usage(strict_json(obj['message'].encode()), day)
+            return sha, ledger_usage(strict_json(obj['message'].encode()), day, self.ceiling)
         except (AttributeError, ValueError, TypeError, KeyError, OverflowError):
             raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_INVALID') from None
 
@@ -242,6 +255,39 @@ class GitHubDailyCalls:
         if self.claimed:
             self.publish(self.day, self.calls, self.previous)
             self.claimed = False
+
+
+def collector_daily_calls(out, suffix, ceiling, setting):
+    override = os.environ.get(setting)
+    if override is not None and (not re.fullmatch(r'[0-9]{1,4}', override) or int(override) < 1):
+        raise ValueError(f'{setting}_INVALID')
+
+    def limit(day):
+        return min(ceiling(day), int(override)) if override is not None else ceiling(day)
+
+    token = os.environ.pop(f'{setting}_GITHUB_LEDGER_TOKEN', '')
+    if os.environ.get('GITHUB_ACTIONS') == 'true' and not token:
+        raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_REQUIRED')
+    remote = (GitHubDailyCalls(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], token,
+                               tag=f'{GitHubDailyCalls.TAG}-{suffix}', ceiling=ceiling) if token else None)
+    return DailyCalls(out, limit, remote, filename=f'daily-calls-{suffix}.json', ceiling=ceiling)
+
+
+def finish_daily_calls(daily):
+    if daily.remote:
+        daily.remote.settle()
+    target = os.environ.get('GITHUB_STEP_SUMMARY')
+    if target:
+        with daily.locked() as fd:
+            day = daily.stopped_day if daily.stopped else now().date()
+            used = daily.used(day, fd)
+            limit = daily.limit_on(day)
+            if daily.remote and daily.remote.day != day:
+                _, persisted = daily.remote.lookup(day)
+                used = max(used, persisted)
+        reason = f' ({DAILY_CALL_CAP})' if daily.stopped else ''
+        with open(target, 'a', encoding='utf-8') as fh:
+            fh.write(f'\n법제처 호출 장부 ({day} KST) · 오늘 {used}/{limit}{reason}\n')
 
 
 def budget_reason(exc):

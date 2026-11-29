@@ -9,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from remote_ledger_fixture import fake_remote_ledger
 sys.path[:0]=[str(Path(__file__).parents[1]/'scripts'),str(Path(__file__).parents[1]/'src')]
 import collect_precedents as wrapper
 from fulltext_release import recover,finalize
@@ -21,7 +22,13 @@ class FulltextOperationTests(unittest.TestCase):
     def test_summary_outputs_survive_both_optional_failures(self):
         with tempfile.TemporaryDirectory() as t:
             outputs=Path(t)/'outputs'
-            with patch.dict(os.environ,{'LAW_OC':'synthetic','GITHUB_OUTPUT':str(outputs),'FULLTEXT_READY':'success'}),patch.object(sys,'argv',['collect','--committee','--fulltext']),patch.object(wrapper,'run',return_value='COMPLETE'),patch.object(wrapper,'summary',return_value={}),patch.object(wrapper,'collect_fulltext',side_effect=ValueError('synthetic')):
+            env = {'LAW_OC': 'synthetic', 'GITHUB_OUTPUT': str(outputs), 'FULLTEXT_READY': 'success',
+                   'GITHUB_STEP_SUMMARY': str(Path(t) / 'summary')}
+            argv = ['collect', '--out', str(Path(t) / 'cache'), '--committee', '--fulltext']
+            with (fake_remote_ledger('PRECEDENT_DAILY_CALLS'), patch.dict(os.environ, env),
+                  patch.object(sys, 'argv', argv), patch.object(wrapper, 'run', return_value='COMPLETE'),
+                  patch.object(wrapper, 'summary', return_value={}),
+                  patch.object(wrapper, 'collect_fulltext', side_effect=ValueError('synthetic'))):
                 # run_committee catches its own failure, before fulltext runs.
                 original=wrapper.run_committee
                 def failed_committee(*args,**kwargs):
@@ -86,12 +93,16 @@ class SummaryBudgetTests(unittest.TestCase):
             seen['committee_deadline'] = deadline
         def fake_fulltext(state, args, deadline, factory):
             seen['fulltext_deadline'] = deadline
-        argv = ['collect_precedents.py', '--out', 'x', '--seconds', '18000', '--committee', '--fulltext']
-        with mock.patch.object(cp, 'run', fake_run), mock.patch.object(cp, 'run_committee', fake_committee), \
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {'LAW_OC': 'synthetic', 'GITHUB_OUTPUT': str(root / 'outputs'),
+               'GITHUB_STEP_SUMMARY': str(root / 'summary')}
+        argv = ['collect_precedents.py', '--out', str(root / 'cache'), '--seconds', '18000', '--committee', '--fulltext']
+        with fake_remote_ledger('PRECEDENT_DAILY_CALLS'), \
+             mock.patch.object(cp, 'run', fake_run), mock.patch.object(cp, 'run_committee', fake_committee), \
              mock.patch.object(cp, 'run_fulltext', fake_fulltext), mock.patch.object(cp, 'write_outputs', lambda *a, **k: None), \
              mock.patch.object(cp, 'summary', lambda out: {}), mock.patch.object(cp.time, 'monotonic', lambda: 1000.0), \
-             mock.patch.dict(cp.os.environ, {'LAW_OC': 'synthetic'}), mock.patch.object(cp.sys, 'argv', argv):
-            cp.main()
+             mock.patch.dict(cp.os.environ, env), mock.patch.object(cp.sys, 'argv', argv):
+            self.assertEqual(cp.main(), 0)
         self.assertEqual(seen['summary_seconds'], 18000)
         self.assertEqual(seen['committee_deadline'], 1000.0 + 15600)
         self.assertEqual(seen['fulltext_deadline'], 1000.0 + 15600)
