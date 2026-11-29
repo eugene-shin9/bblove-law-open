@@ -17,7 +17,9 @@ import tempfile
 import traceback
 import unicodedata
 
-from bblove_law_all import Client, save, today, stamp, write_step_output, collection_complete
+from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
+                            collection_complete, collector_daily_calls, finish_daily_calls,
+                            save, stamp, today, write_step_output)
 from bblove_quality import credential_markers
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import PilotBlocked
@@ -25,6 +27,13 @@ from bblove_v107_pilot import check_date, sanitized, text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from build_mcp_assets_official import encode, iso, META_LIMIT
+
+ADMRUL_DAILY_LIMIT = 300
+
+
+def admrul_daily_ceiling(day):
+    return ADMRUL_DAILY_LIMIT
+
 
 ORG = {'국세청': '1210000', '재정경제부': '1053000'}
 # 기획재정부 was renamed 재정경제부 (정부조직법 제29조·제30조, 개정 2025.10.1). Rules issued
@@ -495,7 +504,7 @@ def validate_raw(raw, row, date, credential='', removals=None):
 
 def code(exc, fallback):
     value = str(exc)
-    return value if re.fullmatch(r'(?:ADMRUL|CREDENTIAL|COLLECTION)_[A-Z_]+', value) else fallback
+    return value if value in BUDGET_REASONS or re.fullmatch(r'(?:ADMRUL|CREDENTIAL|COLLECTION)_[A-Z_]+', value) else fallback
 
 
 def _site(frame):
@@ -537,9 +546,11 @@ def collect(client, out, date):
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
     try:
         rows = catalog(client, out, date)
+    except DailyLedgerError:
+        raise
     except Exception as exc:
         reason = code(exc, 'ADMRUL_CATALOG_FAILED')
-        attempt = {'status': 'INCOMPLETE' if reason == 'COLLECTION_BUDGET_EXHAUSTED' else 'FAILED',
+        attempt = {'status': 'INCOMPLETE' if reason in BUDGET_REASONS else 'FAILED',
                    'reason': reason, 'api_calls': client.calls}
         if reason == 'ADMRUL_CATALOG_FAILED':
             attempt.update(failure_site(exc))
@@ -548,6 +559,8 @@ def collect(client, out, date):
         save(out / 'attempt.json', attempt)
         # Never let a previous complete checkpoint publish after a list failure.
         manifest['catalog_failure'] = reason
+        if reason == DAILY_CALL_CAP:
+            manifest['stop_reason'] = reason
         manifest['documents'] = previous.get('documents', [])
         # Carried like documents, so a not-yet-effective mark survives a failed run.
         manifest['excluded'] = previous.get('excluded', [])
@@ -606,10 +619,14 @@ def collect(client, out, date):
                          collected_at=cached.get('collected_at', stamp()) if reuse else stamp())
             _, arts = validate_raw(raw, entry['row'], date, getattr(client, 'credential', ''), entry)
             entry.update(status='SUCCESS', articles=len(arts))
+        except DailyLedgerError:
+            raise
         except Exception as exc:
             reason = code(exc, 'ADMRUL_DETAIL_FAILED')
-            entry.update(status='FAILED', reason=reason)
-            budget = reason == 'COLLECTION_BUDGET_EXHAUSTED'
+            entry.update(status='PENDING' if reason == DAILY_CALL_CAP else 'FAILED', reason=reason)
+            if reason == DAILY_CALL_CAP:
+                manifest['stop_reason'] = reason
+            budget = reason in BUDGET_REASONS
         manifest['api_calls'] = client.calls
         save(path, manifest)
     manifest['status'] = 'COMPLETE' if collection_complete(manifest['documents']) else 'INCOMPLETE'
@@ -625,10 +642,10 @@ def collect(client, out, date):
 def only_budget(out):
     manifest = strict_json((out / 'manifest.json').read_bytes())
     if manifest.get('catalog_failure'):
-        return manifest['catalog_failure'] == 'COLLECTION_BUDGET_EXHAUSTED'
+        return manifest['catalog_failure'] in BUDGET_REASONS
     docs = manifest['documents']
     return bool(docs) and all(e['status'] in {'SUCCESS', 'PENDING'} or
-        e.get('reason') == 'COLLECTION_BUDGET_EXHAUSTED' for e in docs)
+        e.get('reason') in BUDGET_REASONS for e in docs)
 
 
 def build(source, dest):
@@ -770,13 +787,18 @@ def main():
             credential = os.environ.get('LAW_OC', '')
             if not credential:
                 raise ValueError('CREDENTIAL_NOT_AVAILABLE')
-            complete = collect(Client(credential, seconds=args.seconds), args.out, today())
+            daily = collector_daily_calls(args.out, 'admrul', admrul_daily_ceiling, 'ADMRUL_DAILY_CALLS')
+            complete = collect(Client(credential, seconds=args.seconds, daily=daily), args.out, today())
+            finish_daily_calls(daily)
             write_step_output(complete)
             print('ADMRUL_COMPLETE' if complete else 'ADMRUL_INCOMPLETE')
             return 0 if complete or (args.partial_ok and only_budget(args.out)) else 1
         result = build(args.out, args.dest) if args.command == 'build' else verify(args.dest, args.merge_meta)
         print(json.dumps(result, ensure_ascii=False))
         return 0
+    except DailyLedgerError as exc:
+        print(str(exc))
+        return 1
     except Exception:
         print('ADMRUL_COMMAND_FAILED')
         return 1

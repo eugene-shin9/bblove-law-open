@@ -17,6 +17,10 @@ KINDS = {'별표', '별도', '부록', '도식'}
 BOX = re.compile('[\u2500-\u257f]')
 VERTICAL = set('│┃║┆┊┇┋')
 HORIZONTAL = set('─━═┄┅┈┉')
+TOP_LEFT, TOP_RIGHT = '┌┍┎┏╒╓╔╭', '┐┑┒┓╕╖╗╮'
+BOTTOM_LEFT, BOTTOM_RIGHT = '└┕┖┗╘╙╚╰', '┘┙┚┛╛╜╝╯'
+RULE_LEFT, RULE_RIGHT = '├┝┞┟┠┡┢┣╞╟╠', '┤┥┦┧┨┩┪┫╡╢╣'
+
 
 
 def encode(value):
@@ -91,25 +95,87 @@ def positions(line, wide=WIDE[0]):
     return out
 
 
+def frame_edge(line, left, right):
+    line = line.strip()
+    return len(line) >= 3 and line[0] in left and line[-1] in right
+
+
+def source_cell_count(lines):
+    """Count cells in a closed rectangular grid by its drawn horizontal spans."""
+    if not (frame_edge(lines[0], TOP_LEFT, TOP_RIGHT) and
+            frame_edge(lines[-1], BOTTOM_LEFT, BOTTOM_RIGHT)):
+        return None
+    columns = None
+    rules = 0
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if 0 < i < len(lines) - 1 and line[0] in VERTICAL and line[-1] in VERTICAL:
+            if sum(ch in VERTICAL for ch in line) != columns + 1:
+                return None
+            continue
+        if 0 < i < len(lines) - 1 and not frame_edge(line, RULE_LEFT, RULE_RIGHT):
+            return None
+        joints = [j for j, ch in enumerate(line) if ch not in HORIZONTAL]
+        directions = (i > 0, i < len(lines) - 1)
+        if any(not BOX.fullmatch(line[j]) or strokes(line[j]) != directions for j in joints):
+            return None
+        if any(b - a < 2 for a, b in zip(joints, joints[1:])) or len(joints) < 2:
+            return None
+        spans = len(joints) - 1
+        if columns is not None and spans != columns:
+            return None
+        columns = spans
+        rules += 1
+    return (rules - 1) * columns
+
+
+def structured_cell_count(table):
+    return sum(map(len, table['rows'])) - sum(
+        m['rowspan'] * m['colspan'] - 1 for m in table['merges'])
+
+
+def open_edge(line):
+    line = line.strip()
+    return len(line) >= 2 and line[0] in VERTICAL and line[-1] in VERTICAL
+
+
+def matching_open_edges(before, after):
+    for wide in WIDE:
+        a, b = ([x for x, ch in positions(line, wide) if ch in VERTICAL]
+                for line in (before, after))
+        if a == b:
+            return True
+    return False
+
+
 def parse_block(lines):
     """Try each deterministic width model; the first geometry that parses is used (lossless check follows).
     The strict full-rule grid goes first so every table it accepts keeps its exact earlier view; the
     segment grid only handles what it rejects (partial rules, open frames, one-cell border drift)."""
+    expected = source_cell_count(lines)
     error = None
     for parser in (parse_grid, parse_segments):
         for wide in WIDE:
             try:
-                return parser([positions(s, wide) for s in lines])
+                positioned = [positions(s, wide) for s in lines]
+                result = (parse_grid(positioned, framed=expected is not None) if parser is parse_grid else
+                          parse_segments(positioned, split_blank=expected is None))
             except ValueError as exc:
                 error = error or exc
+                continue
+            if expected is not None and structured_cell_count(result) != expected:
+                raise ValueError('cell_count_mismatch')
+            return result
     raise error
 
 
-def parse_grid(lines):
+def parse_grid(lines, *, framed=False):
     """Infer rectangular cells from border geometry, including empty merge slots."""
     separators = [i for i, line in enumerate(lines)
                   if any(c in HORIZONTAL for _, c in line) and
-                  all(c.isspace() or BOX.fullmatch(c) for _, c in line)]
+                  all(c.isspace() or BOX.fullmatch(c) for _, c in line)
+                  and (not framed or i in (0, len(lines) - 1)
+                       or frame_edge(''.join(c for _, c in line), RULE_LEFT, RULE_RIGHT))]
     if len(separators) < 2 or separators[0] != 0 or separators[-1] != len(lines) - 1:
         raise ValueError('open_or_mixed_border')
     xs = sorted({x for i in separators for x, c in lines[i]
@@ -169,10 +235,9 @@ def parse_grid(lines):
         for line in body:
             fragments = defaultdict(str)
             for x, ch in line:
-                if ch.isspace() or BOX.fullmatch(ch):
-                    # Preserve spaces inside cells; borders themselves are view markup.
-                    if not ch.isspace():
-                        continue
+                # A horizontal stroke inside a framed cell may be a fraction bar.
+                if BOX.fullmatch(ch) and not (framed and ch in HORIZONTAL):
+                    continue
                 if xs[0] < x < xs[-1]:
                     c = next((i for i in range(nc) if xs[i] < x < xs[i + 1]), None)
                     # A missing inner vertical border belongs to its merged cell.
@@ -213,7 +278,7 @@ def strokes(c):
     return up, down
 
 
-def parse_segments(lines):
+def parse_segments(lines, *, split_blank=True):
     """Cells from line×column segments: a rule may span only some columns (a cell spanning rows
     continues through it), the outer frame may be missing, and a border drawn one cell off in
     other rows is snapped. Anything that would need guessing raises instead."""
@@ -335,7 +400,7 @@ def parse_segments(lines):
                 current.append(t)
         if current:
             pieces.append(current)
-        if len(pieces) > 1 and all(all(any(filled[t][c] for t in piece) for c in range(nc)) for piece in pieces):
+        if split_blank and len(pieces) > 1 and all(all(any(filled[t][c] for t in piece) for c in range(nc)) for piece in pieces):
             for t in range(i, j):
                 cut[t] = blank[t]
             for piece in pieces:
@@ -425,12 +490,22 @@ def parse_table(raw):
     if not BOX.search(raw):
         return None, 'not_table'
     try:
-        blocks, current = [], []
+        blocks, current, gap = [], [], []
         for line in raw.splitlines():
-            if BOX.search(line):
-                current.append(line)
-            elif current:
-                blocks.append(current); current = []
+            if not BOX.search(line):
+                if current:
+                    gap.append(line)
+                continue
+            if gap:
+                if open_edge(current[-1]) and open_edge(line):
+                    if any(s.strip() for s in gap) or not matching_open_edges(current[-1], line):
+                        raise ValueError('ambiguous_page_boundary')
+                    # The matching vertical strokes leave the same cells open across the gap.
+                else:
+                    blocks.append(current)
+                    current = []
+                gap = []
+            current.append(line)
         if current:
             blocks.append(current)
         tables = []
@@ -438,7 +513,8 @@ def parse_table(raw):
             # Consecutive pages may touch without blank lines: bottom then top border.
             pages, start = [], 0
             for i in range(1, len(block)):
-                if re.search('[┌╔┏]', block[i]) and re.search('[┘╝┛]', block[i - 1]):
+                if (frame_edge(block[i], TOP_LEFT, TOP_RIGHT) and
+                        frame_edge(block[i - 1], BOTTOM_LEFT, BOTTOM_RIGHT)):
                     pages.append(block[start:i]); start = i
             pages.append(block[start:])
             for page in pages:
