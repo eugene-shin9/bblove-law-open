@@ -158,7 +158,7 @@ class DailyCalls:
                     if persisted > used:
                         self.write(day, persisted, fd)
                         used = persisted
-                if limit - used < needed:
+                if self.effective_limit(day) - used < needed:
                     self.stopped = True
                     self.stopped_day = day
                     raise PilotBlocked(DAILY_CALL_CAP)
@@ -171,6 +171,13 @@ class DailyCalls:
                 if now().date() == day:
                     return
 
+    def effective_limit(self, day):
+        limit = self.limit_on(day)
+        remote_limit = getattr(self.remote, 'available_limit', None)
+        if remote_limit is not None and self.remote.day == day:
+            return min(limit, remote_limit)
+        return limit
+
     def report(self):
         with self.locked() as fd:
             return self.used(now().date(), fd)
@@ -179,6 +186,8 @@ class DailyCalls:
 class GitHubDailyCalls:
     """Keep the reservation across hosted runners even if a checkpoint cannot be saved."""
     TAG = 'collector-daily-calls'
+    # Reserve the separate Worker (1000) and D1 (100) shares under the 5000-key limit.
+    PUBLIC_COMBINED_LIMIT = 5000 - 1000 - 100
 
     def __init__(self, repository, commit, token, *, tag=TAG, ceiling=law_daily_ceiling):
         self.TAG = tag
@@ -189,6 +198,11 @@ class GitHubDailyCalls:
         self.day = None
         self.calls = 0
         self.claimed = False
+        self.available_limit = None
+        # Only these public collectors share a concurrency group and a KST budget.
+        tags = (GitHubDailyCalls.TAG, *(f'{GitHubDailyCalls.TAG}-{s}' for s in ('prec', 'admrul', 'extra')))
+        self.peers = (tuple(t for t in tags if t != tag)
+                      if repository == 'eugene-shin9/bblove-law-open' and tag in tags else ())
 
     def api(self, method, path, payload=None):
         cmd = ['gh', 'api', '--method', method, f'repos/{self.repository}/git/{path}']
@@ -206,17 +220,19 @@ class GitHubDailyCalls:
         except (OSError, ValueError, subprocess.SubprocessError):
             raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_FAILED') from None
 
-    def lookup(self, day):
-        refs = self.api('GET', f'matching-refs/tags/{self.TAG}')
+    def lookup(self, day, *, tag=None, ceiling=None):
+        tag = tag or self.TAG
+        ceiling = ceiling or self.ceiling
+        refs = self.api('GET', f'matching-refs/tags/{tag}')
         try:
             if not isinstance(refs, list):
                 raise ValueError('DAILY_CALL_REMOTE_REFS_INVALID')
-            ref = next((r for r in refs if r['ref'] == f'refs/tags/{self.TAG}'), None)
+            ref = next((r for r in refs if r['ref'] == f'refs/tags/{tag}'), None)
             if ref is None:
                 return None, 0
             sha = ref['object']['sha']
             obj = self.api('GET', f'tags/{sha}')
-            return sha, ledger_usage(strict_json(obj['message'].encode()), day, self.ceiling)
+            return sha, ledger_usage(strict_json(obj['message'].encode()), day, ceiling)
         except (AttributeError, ValueError, TypeError, KeyError, OverflowError):
             raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_INVALID') from None
 
@@ -237,8 +253,17 @@ class GitHubDailyCalls:
     def reserve(self, day, used, limit, needed):
         if day != self.day:
             self.settle()
-            self.previous, persisted = self.lookup(day)
-            self.day, self.calls = day, max(persisted, used)
+            previous, persisted = self.lookup(day)
+            available = limit
+            if self.peers:
+                # Hold room on both the planned history day and its deployed schedule day.
+                history = 500 if day.weekday() in (2, 3) else 0
+                peer_calls = sum(self.lookup(day, tag=t, ceiling=law_daily_ceiling)[1]
+                                 for t in self.peers)
+                available = max(0, min(limit, self.PUBLIC_COMBINED_LIMIT - history - peer_calls))
+            self.previous, self.day, self.calls = previous, day, max(persisted, used)
+            self.available_limit = available
+        limit = min(limit, self.available_limit)
         start = max(self.calls, used)
         if not self.claimed and limit - start >= needed:
             # Reserve the whole available balance before the first possible transport.
@@ -281,7 +306,7 @@ def finish_daily_calls(daily):
         with daily.locked() as fd:
             day = daily.stopped_day if daily.stopped else now().date()
             used = daily.used(day, fd)
-            limit = daily.limit_on(day)
+            limit = daily.effective_limit(day)
             if daily.remote and daily.remote.day != day:
                 _, persisted = daily.remote.lookup(day)
                 used = max(used, persisted)
@@ -1305,7 +1330,8 @@ def main():
         print(str(exc))
         write_step_output(False)
         return 1
-    write_outputs(daily_calls=used, daily_limit=limit, daily_cap_stop=int(daily.stopped))
+    write_outputs(daily_calls=used, daily_limit=daily.effective_limit(daily.stopped_day if daily.stopped else now().date()),
+                  daily_cap_stop=int(daily.stopped))
     print('COLLECTION_COMPLETE' if ok else 'COLLECTION_INCOMPLETE')
     write_step_output(ok)
     # Only this invocation's budget outcome qualifies; old manifests cannot hide list failures.
