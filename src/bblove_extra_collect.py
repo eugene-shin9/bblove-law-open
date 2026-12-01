@@ -8,7 +8,6 @@ from bblove_committee_release import gate
 from bblove_law_all import budget_reason, save, write_raw
 from bblove_precedent_collect import save_manifest
 from bblove_storage import strict_json
-from bblove_tax_p2_collect import PilotBlocked
 
 
 PAGE_SIZE = 100
@@ -237,13 +236,17 @@ def collect(client, out, *, attempts=None):
     for target in TARGETS:
         checkpoint = open_checkpoint(out, target)
         before = client.metrics() if attempts is not None else None
+        if target == 'trty':
+            checkpoint.clear_run_error()
         try:
             checkpoint.fetch_catalog(client)
             checkpoint.fetch_details(client)
-        except PilotBlocked as exc:
+        except (ValueError, RecursionError) as exc:
             if reason := budget_reason(exc):
                 return reason
-            raise
+            if target != 'trty':
+                raise
+            checkpoint.record_run_error(exc)
         finally:
             if before is not None:
                 after = client.metrics()

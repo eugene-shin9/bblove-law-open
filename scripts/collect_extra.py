@@ -17,6 +17,7 @@ from bblove_extra_collect import SCHEMAS, TARGETS, collect, extra_daily_ceiling,
 from bblove_law_all import (Client, collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
+from bblove_treaty_collect import RUN_ERRORS
 from extra_release_resume import download_and_restore, write_resume_bundle
 
 
@@ -32,6 +33,7 @@ def summaries(out):
 
 def is_complete(row, halted):
     return (row['remaining'] == row['failed'] == 0 and not halted and not row.get('search_progress')
+            and not row.get('pending_catalog_day') and not row.get('error')
             and not any(counts['FAILED'] for counts in row.get('language_status', {}).values()))
 
 
@@ -75,7 +77,7 @@ def package(out, dest, scan_dir):
     complete = all(row['complete'] for row in rows.values())
     checkpoints = {target: open_checkpoint(out, target) for target, row in rows.items() if not row['halted']}
     if (not any(cp.catalog_path.exists() or (cp.out / 'raw').is_dir() for cp in checkpoints.values())
-            and not any(row['halted'] for row in rows.values())):
+            and not any(row['halted'] or row.get('error') for row in rows.values())):
         return
     scan_dir.mkdir(parents=True, exist_ok=False)
     dest.mkdir(parents=True, exist_ok=False)
@@ -107,6 +109,9 @@ def verify(dest):
         raise ValueError('EXTRA_RELEASE_MANIFEST_INVALID')
     expected = {'manifest.json'}
     for target, row in manifest['targets'].items():
+        if 'error' in row and (target != 'trty' or not isinstance(row['error'], str)
+                               or row['error'] not in RUN_ERRORS):
+            raise ValueError('EXTRA_RELEASE_TARGET_ERROR_INVALID')
         if any(type(row[key]) is not int or row[key] < 0 for key in ('listed', 'received', 'failed', 'excluded')):
             raise ValueError('EXTRA_RELEASE_COUNTS_INVALID')
         received, failed, excluded = (row[key] for key in ('received', 'failed', 'excluded'))
@@ -135,7 +140,7 @@ def verify(dest):
         if (resume['file'] != name or not isinstance(targets, list) or len(set(targets)) != len(targets)
                 or not set(targets) <= {t for t, row in manifest['targets'].items() if not row['halted']}
                 or any(t not in targets and not row['halted'] and
-                       (row['total'] is not None or row.get('search_progress'))
+                       (row['total'] is not None or row.get('search_progress') or row.get('error'))
                        for t, row in manifest['targets'].items())
                 or path.is_symlink() or sha256(path) != resume['sha256']):
             raise ValueError('EXTRA_RELEASE_CHECKSUM_INVALID')
@@ -170,6 +175,8 @@ def run_collection(out, seconds):
 def report(out):
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
         for target, row in summaries(out).items():
+            if error := row.get('error'):
+                stream.write(f'\n- trty 실패 · {error}\n')
             total = '확인 전' if row['total'] is None else row['total']
             remaining = '확인 전' if row['remaining'] is None else row['remaining']
             stream.write(f"\n- {target} · 목록 {row['listed']}/{total} · 받은 {row['received']} · "

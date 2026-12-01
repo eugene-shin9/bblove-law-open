@@ -19,6 +19,12 @@ SERIAL = '조약일련번호'
 LENGTH_BINS = ('0', '1-999', '1000-4999', '5000-19999', '20000+')
 SAFE_KEY = re.compile(r'[A-Za-z가-힣_][A-Za-z가-힣0-9_ -]{0,63}')
 OMITTED_KEY = '(키 생략)'
+RUN_ERRORS = frozenset((
+    'EXTRA_OBJECT_MISSING', 'EXTRA_SERIAL_INVALID', 'EXTRA_TOTAL_INVALID',
+    'REQUEST_FAILED_AFTER_RETRIES', 'TREATY_LIST_FIELD_INVALID', 'TREATY_LIST_ROWS_INVALID',
+    'TREATY_LIST_ROW_CONFLICT', 'TREATY_LIST_TOTAL_MISMATCH',
+    'TREATY_RECURSION_ERROR', 'TREATY_COLLECTION_FAILED',
+))
 
 
 def safe_key(key):
@@ -113,6 +119,7 @@ class TreatyCheckpoint:
         self.out = out / 'trty'
         self.catalog_path = self.out / 'catalog.json'
         self.errors_path = self.out / 'outcomes.json'
+        self.run_error_path = self.out / 'run-error.json'
         self.catalog = (strict_json(self.catalog_path.read_bytes()) if self.catalog_path.exists()
                         else {'active': None, 'pending': None})
         self.active = self.catalog['active']
@@ -121,6 +128,11 @@ class TreatyCheckpoint:
         self.validate()
 
     def validate(self):
+        for snapshot in (self.active, self.catalog['pending']):
+            if snapshot:
+                restart = snapshot.get('restart', 0)
+                if type(restart) is not int or restart < 0:
+                    raise ValueError('TREATY_CHECKPOINT_RESTART_INVALID')
         if self.active:
             day = date.fromisoformat(self.active['day'])
             totals = self.active['totals']
@@ -194,6 +206,20 @@ class TreatyCheckpoint:
     def save_catalog(self):
         save(self.catalog_path, self.catalog)
 
+    def clear_run_error(self):
+        self.run_error_path.unlink(missing_ok=True)
+
+    def record_run_error(self, exc):
+        code = 'TREATY_RECURSION_ERROR' if isinstance(exc, RecursionError) else str(exc)
+        save(self.run_error_path, code if code in RUN_ERRORS else 'TREATY_COLLECTION_FAILED')
+        pending = self.catalog['pending']
+        if pending:
+            # A rejected page invalidates the whole search. Keep the generation so recovery
+            # cannot restore previously published pages from before this restart.
+            pending['queries'] = {}
+            pending['restart'] = pending.get('restart', 0) + 1
+            self.save_catalog()
+
     def fetch_catalog(self, client):
         day = now().date()
         pending = self.catalog['pending']
@@ -204,6 +230,7 @@ class TreatyCheckpoint:
                         or day <= previous):
                     return
             pending = {'day': day.isoformat(), 'queries': {}}
+            self.catalog['pending'] = pending
         queries = pending['queries']
         for query in QUERIES:
             entry = queries.get(query, {'total': None, 'ids': {}})
@@ -211,33 +238,26 @@ class TreatyCheckpoint:
             while len(found) != entry['total']:
                 doc, _ = client.get('lawSearch.do', {'target': 'trty', 'search': 1, 'query': query,
                                                      'display': PAGE_SIZE, 'page': 1 + len(found) // PAGE_SIZE})
-                try:
-                    total, rows = listing(doc)
-                    batch = dict(rows)
-                    if (entry['total'] not in (None, total) or len(rows) != min(PAGE_SIZE, total - len(found))
-                            or len(batch) != len(rows) or batch.keys() & found.keys()):
-                        raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
-                except ValueError:
-                    self.catalog['pending'] = None
-                    self.save_catalog()
-                    raise
+                total, rows = listing(doc)
+                batch = dict(rows)
+                if (entry['total'] not in (None, total) or len(rows) != min(PAGE_SIZE, total - len(found))
+                        or len(batch) != len(rows) or batch.keys() & found.keys()):
+                    raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
                 entry['total'] = total
                 found.update(batch)
                 queries[query] = entry
-                self.catalog['pending'] = pending
                 self.save_catalog()
 
         ids = {}
         for entry in queries.values():
             for sid, row in entry['ids'].items():
                 if sid in ids and ids[sid][:3] != row:
-                    self.catalog['pending'] = None
-                    self.save_catalog()
                     raise ValueError('TREATY_LIST_ROW_CONFLICT')
                 previous = self.ids.get(sid)
                 revision = previous[3] if previous and previous[:2] == row[:2] else pending['day']
                 ids[sid] = [*row, revision]
-        self.active = {'day': pending['day'], 'totals': {q: queries[q]['total'] for q in QUERIES}, 'ids': ids}
+        self.active = {'day': pending['day'], 'restart': pending.get('restart', 0),
+                       'totals': {q: queries[q]['total'] for q in QUERIES}, 'ids': ids}
         self.catalog = {'active': self.active, 'pending': None}
         self.ids = ids
         self.save_catalog()
@@ -326,6 +346,13 @@ class TreatyCheckpoint:
             'unexpected_roots': {}, 'privacy_rules': {}, 'fields': [],
             'korean_body_lengths': {label: {'count': 0, 'with_attachments': 0} for label in LENGTH_BINS},
         }
+        if pending:
+            row['pending_catalog_day'] = pending['day']
+        if self.run_error_path.exists():
+            error = strict_json(self.run_error_path.read_bytes())
+            if not isinstance(error, str) or error not in RUN_ERRORS:
+                raise ValueError('TREATY_RUN_ERROR_INVALID')
+            row['error'] = error
         roots, privacy = Counter(), Counter()
         for sid in self.ids:
             statuses = self.statuses(sid)
