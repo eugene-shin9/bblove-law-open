@@ -18,6 +18,7 @@ TAG = re.compile(r'extra-[0-9]{8}-r[0-9]+-a[0-9]+(?:-partial)?')
 EXTRA_RAW = re.compile(r'raw/([0-9]{1,12})\.json')
 TREATY_RAW = re.compile(r'raw/([0-9]{1,12})/(ko|en)\.json')
 STATE_FILES = ('catalog.json', 'outcomes.json')
+TREATY_STATE_FILES = (*STATE_FILES, 'run-error.json')
 
 
 def seeded_paths(checkpoint):
@@ -28,7 +29,8 @@ def write_resume_bundle(checkpoints, path):
     targets = []
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as bundle:
         for target, cp in checkpoints.items():
-            state = [p for p in (cp.catalog_path, cp.errors_path) if p.is_file()]
+            names = TREATY_STATE_FILES if target == 'trty' else STATE_FILES
+            state = [cp.out / name for name in names if (cp.out / name).is_file()]
             if target == 'trty':
                 for sid in cp.ids:
                     statuses = cp.statuses(sid)
@@ -75,12 +77,14 @@ def read_state(path, stage, targets):
             target, _, name = entry.filename.partition('/')
             if target not in targets:
                 raise ValueError('EXTRA_RESUME_TARGET_INVALID')
-            if name in STATE_FILES:
+            names = TREATY_STATE_FILES if target == 'trty' else STATE_FILES
+            if name in names:
                 write_raw(stage / target / name, read_member(bundle, entry))
         checkpoints = {target: open_checkpoint(stage, target) for target in targets}
         for entry in entries:
             target, _, name = entry.filename.partition('/')
-            if name not in STATE_FILES:
+            names = TREATY_STATE_FILES if target == 'trty' else STATE_FILES
+            if name not in names:
                 cp = checkpoints[target]
                 dest = raw_path(cp, target, name)
                 if target != 'trty' and (cp.listed or dest.stem in cp.ids):
@@ -142,7 +146,11 @@ def score(cp, target):
                         for counts in row['language_status'].values())
         pending = cp.catalog['pending']
         progress = sum(len(entry['ids']) + 1 for entry in pending['queries'].values()) if pending else 0
-        return saved, processed, row['catalog_day'] or '', cp.active is not None, progress
+        generation = pending or cp.active or {}
+        # Detail counts describe the active catalog. A pending refresh has a
+        # different date and may still carry more old documents than its replacement.
+        return (generation.get('day', ''), generation.get('restart', 0),
+                row['catalog_day'] or '', saved, processed, progress)
     return len(seeded_paths(cp)), len(cp.errors), cp.listed, len(cp.ids)
 
 
@@ -172,6 +180,8 @@ def restore(out, source, tag, verify, summaries):
             for target in targets:
                 expected = {k: v for k, v in manifest['targets'][target].items()
                             if k not in ('file', 'count', 'sha256')}
+                if expected.get('search_progress') and 'pending_catalog_day' not in expected:
+                    expected['pending_catalog_day'] = staged[target].get('pending_catalog_day')
                 if staged[target] != expected:
                     raise ValueError('EXTRA_RESUME_STATE_INVALID')
 

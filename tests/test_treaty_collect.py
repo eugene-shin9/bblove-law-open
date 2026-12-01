@@ -170,6 +170,83 @@ class TreatyTests(unittest.TestCase):
         self.assertTrue(summaries(self.out)['trty']['complete'])
         self.assertEqual(self.run_collect([], current=next_week), ('DETAILS_ATTEMPTED', []))
 
+    def test_bad_treaty_list_allows_other_targets_and_restarts_from_page_one(self):
+        bad_pages = (treaty_list([], total=2), treaty_list(['1', '1']))
+        for number, bad in enumerate(bad_pages):
+            with self.subTest(bad=number):
+                out = self.root / f'bad-{number}'
+                result, requests = self.run_collect([
+                    bad, listing('expc', ['1', '2']), detail('expc', '2')
+                ], limit=3, out=out)
+                self.assertEqual(result, 'DAILY_CALL_CAP')
+                self.assertEqual([r['target'] for r in requests], ['trty', 'expc', 'expc'])
+                dest = self.root / f'release-{number}'
+                manifest = package(out, dest, self.root / f'scan-{number}')
+                self.assertEqual(manifest['targets']['trty']['error'], 'TREATY_LIST_TOTAL_MISMATCH')
+                self.assertFalse(manifest['targets']['trty']['complete'])
+                self.assertEqual(manifest['targets']['expc']['count'], 1)
+                path = self.root / f'summary-{number}'
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(path)}):
+                    report(out)
+                self.assertIn('trty 실패 · TREATY_LIST_TOTAL_MISMATCH', path.read_text())
+
+                restored = self.root / f'restored-{number}'
+                self.assertEqual(restore(restored, dest, TAG, verify, summaries)['trty'], f'Release {TAG}')
+                result, requests = self.run_collect([*query_responses([]), detail('expc', '1'), listing('detc', [])],
+                                                    current=SATURDAY.replace(day=6), out=restored)
+                self.assertEqual(result, 'DETAILS_ATTEMPTED')
+                self.assertEqual([(r['query'], r['page']) for r in requests if r['target'] == 'trty'],
+                                 [(query, '1') for query in QUERIES])
+                self.assertNotIn('error', summaries(restored)['trty'])
+
+    def test_treaty_failure_never_reports_exception_values(self):
+        failures = ((ValueError('untrusted payload'), 'TREATY_COLLECTION_FAILED'),
+                    (RecursionError('untrusted payload'), 'TREATY_RECURSION_ERROR'))
+        for error, code in failures:
+            with self.subTest(code=code), patch.object(TreatyCheckpoint, 'fetch_catalog', side_effect=error):
+                result, requests = self.run_collect([listing('expc', []), listing('detc', [])])
+                self.assertEqual(result, 'DETAILS_ATTEMPTED')
+                self.assertEqual(summaries(self.out)['trty']['error'], code)
+
+    def test_new_refresh_with_one_language_wins_over_complete_old_release(self):
+        self.run_collect([*query_responses(['1', '2']),
+                          *(treaty(sid, 'Old') for sid in ('1', '2') for _ in LANGUAGES),
+                          listing('expc', []), listing('detc', [])])
+        old = self.root / 'old'
+        package(self.out, old, self.root / 'old-scan')
+        changed = treaty_list(['1', '2'], {'2': '20210101'})
+        result, requests = self.run_collect([changed, *query_responses()[1:], treaty('2', '새 내용')],
+                                            limit=5, current=SATURDAY.replace(day=12))
+        self.assertEqual(result, 'DAILY_CALL_CAP')
+        self.assertEqual(requests[-1]['chrClsCd'], '010202')
+        self.assertEqual(summaries(self.out)['trty']['received'], 1)
+        self.assertEqual(restore(self.out, old, TAG, verify, summaries)['trty'], '캐시')
+        result, requests = self.run_collect([treaty('2', 'New')], current=SATURDAY.replace(day=13))
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests], [('2', '010203')])
+
+    def test_pending_refresh_and_restart_win_over_older_search_pages(self):
+        self.run_collect([*query_responses([]), listing('expc', []), listing('detc', [])])
+        old = self.root / 'old'
+        package(self.out, old, self.root / 'old-scan')
+        with patch('bblove_treaty_collect.PAGE_SIZE', 1):
+            result, requests = self.run_collect([treaty_list(['1'], total=2)],
+                                                limit=1, current=SATURDAY.replace(day=12))
+            self.assertEqual(result, 'DAILY_CALL_CAP')
+            self.assertEqual([r['target'] for r in requests], ['trty'])
+            self.assertNotIn('error', summaries(self.out)['trty'])
+            self.assertEqual(restore(self.out, old, TAG, verify, summaries)['trty'], '캐시')
+            pending = self.root / 'pending'
+            package(self.out, pending, self.root / 'pending-scan')
+            result, requests = self.run_collect([treaty_list(['1'], total=2)], current=SATURDAY.replace(day=13))
+            self.assertEqual(result, 'DETAILS_ATTEMPTED')
+            self.assertEqual(requests[0]['page'], '2')
+            self.assertEqual(summaries(self.out)['trty']['error'], 'TREATY_LIST_TOTAL_MISMATCH')
+            self.assertEqual(restore(self.out, pending, TAG, verify, summaries)['trty'], '캐시')
+            result, requests = self.run_collect(query_responses([]), current=SATURDAY.replace(day=14))
+            self.assertEqual(result, 'DETAILS_ATTEMPTED')
+            self.assertEqual([(r['query'], r['page']) for r in requests], [(query, '1') for query in QUERIES])
+
     def test_halt_only_treaty_above_five_percent(self):
         result, _ = self.run_collect([*query_responses(['1', '2']),
                                       treaty('1', '안전한 본문'), treaty('1', 'user&#64;example.invalid'),
