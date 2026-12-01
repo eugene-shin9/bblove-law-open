@@ -231,6 +231,7 @@ class TreatyCheckpoint:
                     return
             pending = {'day': day.isoformat(), 'queries': {}}
             self.catalog['pending'] = pending
+            self.save_catalog()
         queries = pending['queries']
         for query in QUERIES:
             entry = queries.get(query, {'total': None, 'ids': {}})
