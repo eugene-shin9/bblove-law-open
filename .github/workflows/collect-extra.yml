@@ -1,4 +1,4 @@
-name: Collect MOLEG interpretations and Constitutional Court decisions
+name: Collect tax treaties, MOLEG interpretations and Constitutional Court decisions
 on:
   workflow_dispatch:
   schedule:
@@ -36,6 +36,10 @@ jobs:
           key: extra-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             extra-v1-
+      - name: Compare cached and published checkpoints
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/collect_extra.py resume
       - name: Check that the credential is configured
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -66,7 +70,7 @@ jobs:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/extra-collection
       - name: Report progress
-        if: always()
+        if: "!cancelled() && steps.scan.outcome == 'success'"
         run: python -I scripts/collect_extra.py report
       - name: Build and verify Release
         id: package

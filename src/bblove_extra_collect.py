@@ -1,4 +1,4 @@
-"""Resumable collection of MOLEG interpretations and Constitutional Court decisions."""
+"""Resumable collection of treaties, interpretations and Constitutional Court decisions."""
 from dataclasses import dataclass
 from datetime import date
 from html import unescape
@@ -8,7 +8,6 @@ from bblove_committee_release import gate
 from bblove_law_all import budget_reason, save, write_raw
 from bblove_precedent_collect import save_manifest
 from bblove_storage import strict_json
-from bblove_tax_p2_collect import PilotBlocked
 
 
 PAGE_SIZE = 100
@@ -35,6 +34,9 @@ SCHEMAS = {
     'detc': Schema('DetcSearch', 'Detc', 'DetcService', '헌재결정례일련번호', '종국일자', '종국일자',
                    '사건번호', '사건명', ('판시사항', '결정요지', '전문'), 'efdes'),
 }
+
+
+TARGETS = ('trty', *SCHEMAS)
 
 
 def extra_daily_ceiling(day):
@@ -113,13 +115,14 @@ def strings(node):
         yield str(node)
 
 
+def pii_rules(value):
+    decoded = unescape(value)
+    return gate({'value': value, 'decoded': decoded, 'visible': re.sub(r'<[^<>]*>', '', decoded)})
+
+
 def contains_pii(doc):
     # Scan all source strings, including keys and fields outside the normalized projection.
-    for value in strings(doc):
-        decoded = unescape(value)
-        if gate({'value': value, 'decoded': decoded, 'visible': re.sub(r'<[^<>]*>', '', decoded)}):
-            return True
-    return False
+    return any(pii_rules(value) for value in strings(doc))
 
 
 class Checkpoint:
@@ -190,6 +193,11 @@ class Checkpoint:
             save_manifest(self.catalog_path, {'total': self.total, 'page': self.page, 'ids': self.ids})
 
     def fetch_details(self, client):
+        # A legacy release has raw documents but no source catalog or outcome IDs.
+        # Reconcile the recovered documents against the new list before spending detail calls.
+        raw_dir = self.out / 'raw'
+        if raw_dir.exists() and any(path.stem not in self.ids for path in raw_dir.glob('*.json')):
+            raise ValueError('RESUME_SOURCE_INVALID')
         ordered = sorted(self.ids, key=lambda sid: (self.ids[sid], int(sid)), reverse=True)
         for sid in ordered:
             if sid in self.errors or self.raw_path(sid).is_file():
@@ -217,14 +225,33 @@ class Checkpoint:
                 'remaining': None if self.total is None else self.total - received - failed - excluded}
 
 
-def collect(client, out):
-    for target in SCHEMAS:
-        checkpoint = Checkpoint(out, target)
+def open_checkpoint(out, target):
+    if target == 'trty':
+        from bblove_treaty_collect import TreatyCheckpoint
+        return TreatyCheckpoint(out)
+    return Checkpoint(out, target)
+
+
+def collect(client, out, *, attempts=None):
+    for target in TARGETS:
+        checkpoint = open_checkpoint(out, target)
+        before = client.metrics() if attempts is not None else None
+        if target == 'trty':
+            checkpoint.clear_run_error()
         try:
             checkpoint.fetch_catalog(client)
             checkpoint.fetch_details(client)
-        except PilotBlocked as exc:
+        except (ValueError, RecursionError) as exc:
             if reason := budget_reason(exc):
                 return reason
-            raise
+            if target != 'trty':
+                raise
+            checkpoint.record_run_error(exc)
+        finally:
+            if before is not None:
+                after = client.metrics()
+                attempts[target] = {
+                    kind: after.get(key, 0) - before.get(key, 0)
+                    for kind, key in (('list', 'catalog_request_attempts'), ('detail', 'detail_request_attempts'))
+                }
     return 'DETAILS_ATTEMPTED'
