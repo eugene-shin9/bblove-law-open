@@ -1,31 +1,40 @@
 #!/usr/bin/env python3
-"""Collect, package and report the two extra DRF catalogs."""
+"""Collect, package and report the extra DRF catalogs."""
 import argparse
 from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
 from shutil import copyfileobj
+from subprocess import SubprocessError
 import sys
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'src')]
 
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
-from bblove_extra_collect import SCHEMAS, Checkpoint, collect, extra_daily_ceiling
+from bblove_extra_collect import SCHEMAS, TARGETS, collect, extra_daily_ceiling, open_checkpoint
 from bblove_law_all import (Client, collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
+from bblove_treaty_collect import RUN_ERRORS
+from extra_release_resume import download_and_restore, write_resume_bundle
 
 
 def summaries(out):
     rows = {}
-    for target in SCHEMAS:
-        row = Checkpoint(out, target).counts()
+    for target in TARGETS:
+        row = open_checkpoint(out, target).counts()
         usable = row['received'] + row['excluded']
         halted = 100 * row['excluded'] > EXCLUSION_HALT_PERCENT * usable
-        rows[target] = dict(row, halted=halted, complete=row['remaining'] == row['failed'] == 0 and not halted)
+        rows[target] = dict(row, halted=halted, complete=is_complete(row, halted))
     return rows
+
+
+def is_complete(row, halted):
+    return (row['remaining'] == row['failed'] == 0 and not halted and not row.get('search_progress')
+            and not row.get('pending_catalog_day') and not row.get('error')
+            and not any(counts['FAILED'] for counts in row.get('language_status', {}).values()))
 
 
 def sha256(path):
@@ -33,19 +42,30 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def bundle_records(checkpoint):
+    if checkpoint.out.name == 'trty':
+        for sid, languages, normalized in checkpoint.release_records():
+            yield {f'raw/{sid}/{lang}.json': raw for lang, raw in languages.items()}, normalized
+        return
+    for sid in checkpoint.ids:
+        if checkpoint.raw_path(sid).is_file():
+            raw, normalized = checkpoint.read(sid)
+            yield {f'raw/{sid}.json': raw}, normalized
+
+
 def write_bundle(checkpoint, path, scan_path):
     # Keep the normalized stream available for the credential scan before uploading the ZIP.
+    count = 0
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as bundle, scan_path.open('w+b') as records:
-        for sid in checkpoint.ids:
-            if not checkpoint.raw_path(sid).is_file():
-                continue
-            raw, normalized = checkpoint.read(sid)
-            bundle.writestr(f'raw/{sid}.json', raw)
+        for originals, normalized in bundle_records(checkpoint):
+            for name, raw in originals.items():
+                bundle.writestr(name, raw)
             records.write(record_bytes(normalized) + b'\n')
+            count += 1
         records.seek(0)
         with bundle.open('records.jsonl', 'w', force_zip64=True) as dest:
             copyfileobj(records, dest)
-        return len(bundle.namelist()) - 1
+    return count
 
 
 def package(out, dest, scan_dir):
@@ -55,7 +75,9 @@ def package(out, dest, scan_dir):
         return
     available = [target for target, row in rows.items() if row['received'] and not row['halted']]
     complete = all(row['complete'] for row in rows.values())
-    if not available and not complete:
+    checkpoints = {target: open_checkpoint(out, target) for target, row in rows.items() if not row['halted']}
+    if (not any(cp.catalog_path.exists() or (cp.out / 'raw').is_dir() for cp in checkpoints.values())
+            and not any(row['halted'] or row.get('error') for row in rows.values())):
         return
     scan_dir.mkdir(parents=True, exist_ok=False)
     dest.mkdir(parents=True, exist_ok=False)
@@ -63,10 +85,15 @@ def package(out, dest, scan_dir):
                 'complete': complete, 'targets': rows}
     for target in available:
         path = dest / f'{target}.zip'
-        count = write_bundle(Checkpoint(out, target), path, scan_dir / f'{target}.jsonl')
+        count = write_bundle(checkpoints[target], path, scan_dir / f'{target}.jsonl')
         if count != rows[target]['received'] or path.stat().st_size >= 2 * 1024**3:
             raise ValueError('EXTRA_RELEASE_BUNDLE_INVALID')
         rows[target] = dict(rows[target], file=path.name, count=count, sha256=sha256(path))
+    resume = dest / 'resume.zip'
+    targets = write_resume_bundle(checkpoints, resume)
+    if resume.stat().st_size >= 2 * 1024**3:
+        raise ValueError('EXTRA_RELEASE_BUNDLE_INVALID')
+    manifest['resume'] = {'file': resume.name, 'sha256': sha256(resume), 'targets': targets}
     save(dest / 'manifest.json', manifest)
     verify(dest)
     return manifest
@@ -75,12 +102,16 @@ def package(out, dest, scan_dir):
 def verify(dest):
     manifest = strict_json((dest / 'manifest.json').read_bytes())
     if (manifest['kind'] != 'extra-raw' or manifest['format_version'] != 1
-            or set(manifest['targets']) != set(SCHEMAS)
+            or set(manifest['targets']) not in (set(SCHEMAS), set(TARGETS))
+            or ('resume' in manifest) != ('trty' in manifest['targets'])
             or datetime.fromisoformat(manifest['collected_at']).tzinfo is None
             or manifest['complete'] is not all(row['complete'] for row in manifest['targets'].values())):
         raise ValueError('EXTRA_RELEASE_MANIFEST_INVALID')
     expected = {'manifest.json'}
     for target, row in manifest['targets'].items():
+        if 'error' in row and (target != 'trty' or not isinstance(row['error'], str)
+                               or row['error'] not in RUN_ERRORS):
+            raise ValueError('EXTRA_RELEASE_TARGET_ERROR_INVALID')
         if any(type(row[key]) is not int or row[key] < 0 for key in ('listed', 'received', 'failed', 'excluded')):
             raise ValueError('EXTRA_RELEASE_COUNTS_INVALID')
         received, failed, excluded = (row[key] for key in ('received', 'failed', 'excluded'))
@@ -89,7 +120,7 @@ def verify(dest):
         if (received + failed + excluded > row['listed']
                 or (total is not None and (type(total) is not int or total < row['listed']))
                 or remaining != (None if total is None else total - received - failed - excluded)
-                or row['halted'] is not halted or row['complete'] is not (remaining == failed == 0 and not halted)):
+                or row['halted'] is not halted or row['complete'] is not is_complete(row, halted)):
             raise ValueError('EXTRA_RELEASE_COUNTS_INVALID')
         if halted or not received:
             if {'file', 'count', 'sha256'} & row.keys():
@@ -101,8 +132,22 @@ def verify(dest):
                 or path.is_symlink() or sha256(path) != row['sha256']):
             raise ValueError('EXTRA_RELEASE_CHECKSUM_INVALID')
         expected.add(name)
+    if 'resume' in manifest:
+        resume = manifest['resume']
+        name = 'resume.zip'
+        path = dest / name
+        targets = resume['targets']
+        if (resume['file'] != name or not isinstance(targets, list) or len(set(targets)) != len(targets)
+                or not set(targets) <= {t for t, row in manifest['targets'].items() if not row['halted']}
+                or any(t not in targets and not row['halted'] and
+                       (row['total'] is not None or row.get('search_progress') or row.get('error'))
+                       for t, row in manifest['targets'].items())
+                or path.is_symlink() or sha256(path) != resume['sha256']):
+            raise ValueError('EXTRA_RELEASE_CHECKSUM_INVALID')
+        expected.add(name)
     if {path.name for path in dest.iterdir()} != expected:
         raise ValueError('EXTRA_RELEASE_INVENTORY')
+    return manifest
 
 
 def run_collection(out, seconds):
@@ -111,11 +156,18 @@ def run_collection(out, seconds):
         raise ValueError('LAW_OC_NOT_AVAILABLE')
     daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
     try:
-        reason = collect(Client(credential, seconds=seconds, daily=daily), out)
+        client = Client(credential, seconds=seconds, daily=daily)
+        attempts = {}
+        reason = collect(client, out, attempts=attempts)
+        counted = sum(sum(counts.values()) for counts in attempts.values())
+        if counted != client.calls:
+            raise ValueError('EXTRA_CALL_COUNT_MISMATCH')
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
             with open(summary, 'a', encoding='utf-8') as stream:
-                stream.write(f'\n수집 종료 · {reason}\n')
+                stream.write(f'\n수집 종료 · {reason} · 이번 실행 API 호출 {counted}회\n')
+                for target, counts in attempts.items():
+                    stream.write(f"- {target} · 목록 호출 {counts['list']}회 · 상세 호출 {counts['detail']}회\n")
     finally:
         finish_daily_calls(daily)
 
@@ -123,6 +175,8 @@ def run_collection(out, seconds):
 def report(out):
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
         for target, row in summaries(out).items():
+            if error := row.get('error'):
+                stream.write(f'\n- trty 실패 · {error}\n')
             total = '확인 전' if row['total'] is None else row['total']
             remaining = '확인 전' if row['remaining'] is None else row['remaining']
             stream.write(f"\n- {target} · 목록 {row['listed']}/{total} · 받은 {row['received']} · "
@@ -130,18 +184,46 @@ def report(out):
             if row['halted']:
                 stream.write(' · 개인정보 관문 5% 초과로 게시 중단')
             stream.write('\n')
+            if target != 'trty':
+                continue
+            for query in row['search_totals']:
+                stream.write(f"  - 제목 검색 {query} · totalCnt {row['search_totals'][query]}\n")
+            for query, entry in row['search_progress'].items():
+                stream.write(f"  - 진행 중인 제목 검색 {query} · 목록 {entry['listed']}/{entry['total']}\n")
+            stream.write(f"  - 일련번호 합집합 {row['listed']} · 영문 없음 {row['english_missing']} · "
+                         f"한글 본문 없음 {row['korean_body_missing']}\n")
+            for lang, counts in row['language_status'].items():
+                stream.write(f"  - {lang} · 성공 {counts['SUCCESS']} · 실패 {counts['FAILED']} · "
+                             f"개인정보 제외 {counts['EXCLUDED']} · 남은 {counts['PENDING']}\n")
+            for key, count in sorted(row['unexpected_roots'].items()):
+                stream.write(f"  - 다른 최상위 키 `{key}` · {count}\n")
+            for rule, count in sorted(row['privacy_rules'].items()):
+                stream.write(f"  - 개인정보 규칙 {rule} · {count}\n")
+            for label, bucket in row['korean_body_lengths'].items():
+                stream.write(f"  - 한글 본문 {label}자 · {bucket['count']}건 · "
+                             f"첨부파일 있음 {bucket['with_attachments']}건\n")
 
 
-def main():
+def report_resume(sources):
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as stream:
+            for target, source in sources.items():
+                stream.write(f'\n- {target} · 이어 받은 곳: {source}\n')
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('collect', 'report', 'package', 'mark-published'))
+    parser.add_argument('action', choices=('resume', 'collect', 'report', 'package', 'mark-published'))
     parser.add_argument('--out', type=Path, default=Path('auto/extra-collection'))
     parser.add_argument('--dest', type=Path, default=Path('release-extra'))
     parser.add_argument('--scan-dir', type=Path, default=Path('auto/extra-release-scan'))
     parser.add_argument('--seconds', type=int, default=3500)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
-        if args.action == 'collect':
+        if args.action == 'resume':
+            report_resume(download_and_restore(args.out, verify, summaries))
+        elif args.action == 'collect':
             run_collection(args.out, args.seconds)
         elif args.action == 'report':
             report(args.out)
@@ -151,8 +233,10 @@ def main():
                 write_outputs(ready='true', complete=str(manifest['complete']).lower())
         else:
             save(args.out / 'published.json', summaries(args.out))
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError, zipfile.BadZipFile):
-        message = 'EXTRA_' + args.action.upper().replace('-', '_') + '_FAILED'
+    except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError,
+            SubprocessError, zipfile.BadZipFile):
+        message = ('RESUME_SOURCE_INVALID' if args.action == 'resume' else
+                   'EXTRA_' + args.action.upper().replace('-', '_') + '_FAILED')
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary and args.action != 'report':
             with open(summary, 'a', encoding='utf-8') as stream:

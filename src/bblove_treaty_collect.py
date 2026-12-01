@@ -1,0 +1,392 @@
+"""Collect the two official language versions of tax treaties under the extra ledger."""
+from collections import Counter
+from datetime import date
+import re
+from shutil import rmtree
+
+from bblove_extra_collect import numeric_count, object_at, pii_rules, serial, strings
+from bblove_committee_release import PATTERNS
+from bblove_law_all import budget_reason, now, save, write_raw
+from bblove_storage import strict_json
+
+
+QUERIES = ('이중과세', '조세', '탈세', '세무')
+LANGUAGES = {'ko': '010202', 'en': '010203'}
+REFRESH_WEEKDAY = 5  # Saturday, KST
+PAGE_SIZE = 100
+ROOT = 'BothTrtyService'
+SERIAL = '조약일련번호'
+LENGTH_BINS = ('0', '1-999', '1000-4999', '5000-19999', '20000+')
+SAFE_KEY = re.compile(r'[A-Za-z가-힣_][A-Za-z가-힣0-9_ -]{0,63}')
+OMITTED_KEY = '(키 생략)'
+RUN_ERRORS = frozenset((
+    'EXTRA_OBJECT_MISSING', 'EXTRA_SERIAL_INVALID', 'EXTRA_TOTAL_INVALID',
+    'REQUEST_FAILED_AFTER_RETRIES', 'TREATY_LIST_FIELD_INVALID', 'TREATY_LIST_ROWS_INVALID',
+    'TREATY_LIST_ROW_CONFLICT', 'TREATY_LIST_TOTAL_MISMATCH',
+    'TREATY_RECURSION_ERROR', 'TREATY_COLLECTION_FAILED',
+))
+
+
+def safe_key(key):
+    return key if SAFE_KEY.fullmatch(key) and not pii_rules(key) else OMITTED_KEY
+
+
+def field(row, key):
+    value = row.get(key)
+    return str(value) if type(value) in (str, int) else ''
+
+
+def catalog_row(row):
+    values = [field(row, key) for key in ('발효일자', '관보게제일자', '조약구분명')]
+    if any(len(value) > 128 or pii_rules(value) for value in values):
+        raise ValueError('TREATY_LIST_FIELD_INVALID')
+    return values
+
+
+def listing(doc):
+    root = object_at(doc, 'TrtySearch')
+    total = numeric_count(root.get('totalCnt'))
+    rows = root.get('Trty', [])
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError('TREATY_LIST_ROWS_INVALID')
+    return total, [(serial(row.get(SERIAL)), catalog_row(row)) for row in rows]
+
+
+def optional_object(row, key):
+    value = row.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def attachment_list(row, key):
+    value = row.get(key)
+    if isinstance(value, str):
+        value = [value]
+    return [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
+def language_record(doc, sid):
+    if set(doc) != {ROOT}:
+        raise ValueError('TREATY_ROOT_INVALID')
+    treaty = object_at(doc, ROOT)
+    body = object_at(treaty, '조약내용').get('조약내용')
+    if not isinstance(body, str):
+        raise ValueError('TREATY_BODY_MISSING')
+    basic = optional_object(treaty, '조약기본정보')
+    if basic.get(SERIAL) not in (None, '') and serial(basic[SERIAL]) != sid:
+        raise ValueError('TREATY_DETAIL_IDENTITY')
+    info = optional_object(treaty, '추가정보')
+    files = optional_object(treaty, '첨부파일')
+    return {
+        'number': field(basic, '조약번호'),
+        'title_ko': field(basic, '조약명_한글'),
+        'title_en': field(basic, '조약명_영문'),
+        'kind_code': field(basic, '조약구분코드'),
+        'signed': field(basic, '서명일자'),
+        'effective': field(basic, '발효일자'),
+        'gazette': field(basic, '관보게재일자'),
+        'country_ko': field(info, '체결대상국가한글'),
+        'country_code': field(info, '국가코드'),
+        'field_code': field(info, '양자조약분야코드'),
+        'field_name': field(info, '양자조약분야명'),
+        'body': body,
+        'attachments': {'names': attachment_list(files, '첨부파일명'),
+                        'links': attachment_list(files, '첨부파일링크')},
+    }
+
+
+def normalize(sid, row, records):
+    fields = ('number', 'title_ko', 'title_en', 'kind_code', 'signed', 'effective', 'gazette',
+              'country_ko', 'country_code', 'field_code', 'field_name')
+    normalized = {key: next((records[lang][key] for lang in LANGUAGES
+                             if lang in records and records[lang][key]), '') for key in fields}
+    normalized['effective'] = normalized['effective'] or row[0]
+    normalized['gazette'] = normalized['gazette'] or row[1]
+    body = {lang: records[lang]['body'] if lang in records else None for lang in LANGUAGES}
+    return dict(normalized, id=sid, target='trty', kind_name=row[2], body=body,
+                body_length={lang: len(text) if text is not None else None for lang, text in body.items()},
+                attachments={lang: records[lang]['attachments'] if lang in records else {'names': [], 'links': []}
+                             for lang in LANGUAGES})
+
+
+def length_bin(length):
+    return LENGTH_BINS[sum(length >= bound for bound in (1, 1000, 5000, 20000))]
+
+
+class TreatyCheckpoint:
+    def __init__(self, out):
+        self.out = out / 'trty'
+        self.catalog_path = self.out / 'catalog.json'
+        self.errors_path = self.out / 'outcomes.json'
+        self.run_error_path = self.out / 'run-error.json'
+        self.catalog = (strict_json(self.catalog_path.read_bytes()) if self.catalog_path.exists()
+                        else {'active': None, 'pending': None})
+        self.active = self.catalog['active']
+        self.ids = self.active['ids'] if self.active else {}
+        self.errors = strict_json(self.errors_path.read_bytes()) if self.errors_path.exists() else {}
+        self.validate()
+
+    def validate(self):
+        for snapshot in (self.active, self.catalog['pending']):
+            if snapshot:
+                restart = snapshot.get('restart', 0)
+                if type(restart) is not int or restart < 0:
+                    raise ValueError('TREATY_CHECKPOINT_RESTART_INVALID')
+        if self.active:
+            day = date.fromisoformat(self.active['day'])
+            totals = self.active['totals']
+            if (tuple(totals) != QUERIES or any(type(n) is not int or n < 0 for n in totals.values())
+                    or not max(totals.values()) <= len(self.ids) <= sum(totals.values())):
+                raise ValueError('TREATY_CHECKPOINT_TOTAL_INVALID')
+            for sid, row in self.ids.items():
+                serial(sid)
+                if len(row) != 4 or date.fromisoformat(row[3]) > day:
+                    raise ValueError('TREATY_CHECKPOINT_ROW_INVALID')
+                self.validate_row(row[:3])
+        pending = self.catalog['pending']
+        if pending:
+            day = date.fromisoformat(pending['day'])
+            if self.active and day <= date.fromisoformat(self.active['day']):
+                raise ValueError('TREATY_CHECKPOINT_REFRESH_INVALID')
+            for index, (query, entry) in enumerate(pending['queries'].items()):
+                if (query != QUERIES[index] or numeric_count(entry['total']) != entry['total']
+                        or len(entry['ids']) > entry['total']
+                        or (len(entry['ids']) < entry['total'] and
+                            (index != len(pending['queries']) - 1 or len(entry['ids']) % PAGE_SIZE))):
+                    raise ValueError('TREATY_CHECKPOINT_LIST_INVALID')
+                for sid, row in entry['ids'].items():
+                    serial(sid)
+                    self.validate_row(row)
+        for sid, outcome in self.errors.items():
+            serial(sid)
+            date.fromisoformat(outcome['revision'])
+            for lang, result in outcome['languages'].items():
+                if (lang not in LANGUAGES or result['status'] not in ('FAILED', 'EXCLUDED', 'WITHHELD')
+                        or (result['status'] == 'WITHHELD' and not
+                            any(x['status'] == 'EXCLUDED' for x in outcome['languages'].values()))
+                        or (result['status'] == 'EXCLUDED' and
+                            (not result['rules'] or set(result['rules']) - PATTERNS.keys()))
+                        or any(key != OMITTED_KEY and safe_key(key) != key for key in result.get('keys', []))):
+                    raise ValueError('TREATY_CHECKPOINT_OUTCOME_INVALID')
+
+    @staticmethod
+    def validate_row(row):
+        if not isinstance(row, list) or len(row) != 3 or any(
+                not isinstance(value, str) or len(value) > 128 or pii_rules(value) for value in row):
+            raise ValueError('TREATY_CHECKPOINT_ROW_INVALID')
+
+    def outcomes(self, sid):
+        outcome = self.errors.get(sid, {})
+        return outcome.get('languages', {}) if outcome.get('revision') == self.ids[sid][3] else {}
+
+    def raw_path(self, sid, lang):
+        return self.out / 'raw' / sid / f'{self.ids[sid][3]}-{lang}.json'
+
+    def read_language(self, sid, lang):
+        path = self.raw_path(sid, lang)
+        if path.is_symlink() or lang in self.outcomes(sid):
+            raise ValueError('TREATY_CHECKPOINT_RAW_INVALID')
+        raw = path.read_bytes()
+        doc = strict_json(raw)
+        record = language_record(doc, sid)
+        if any(pii_rules(value) for value in strings(doc)):
+            raise ValueError('TREATY_CHECKPOINT_PRIVACY')
+        return raw, record
+
+    def statuses(self, sid):
+        outcomes = self.outcomes(sid)
+        return {lang: (outcomes[lang]['status'] if lang in outcomes else
+                       'SUCCESS' if self.raw_path(sid, lang).is_file() else 'PENDING')
+                for lang in LANGUAGES}
+
+    def details_pending(self):
+        return any('PENDING' in self.statuses(sid).values() for sid in self.ids)
+
+    def save_catalog(self):
+        save(self.catalog_path, self.catalog)
+
+    def clear_run_error(self):
+        self.run_error_path.unlink(missing_ok=True)
+
+    def record_run_error(self, exc):
+        code = 'TREATY_RECURSION_ERROR' if isinstance(exc, RecursionError) else str(exc)
+        save(self.run_error_path, code if code in RUN_ERRORS else 'TREATY_COLLECTION_FAILED')
+        pending = self.catalog['pending']
+        if pending:
+            # A rejected page invalidates the whole search. Keep the generation so recovery
+            # cannot restore previously published pages from before this restart.
+            pending['queries'] = {}
+            pending['restart'] = pending.get('restart', 0) + 1
+            self.save_catalog()
+
+    def fetch_catalog(self, client):
+        day = now().date()
+        pending = self.catalog['pending']
+        if pending is None:
+            if self.active:
+                previous = date.fromisoformat(self.active['day'])
+                if (self.details_pending() or day.weekday() != REFRESH_WEEKDAY
+                        or day <= previous):
+                    return
+            pending = {'day': day.isoformat(), 'queries': {}}
+            self.catalog['pending'] = pending
+            self.save_catalog()
+        queries = pending['queries']
+        for query in QUERIES:
+            entry = queries.get(query, {'total': None, 'ids': {}})
+            found = entry['ids']
+            while len(found) != entry['total']:
+                doc, _ = client.get('lawSearch.do', {'target': 'trty', 'search': 1, 'query': query,
+                                                     'display': PAGE_SIZE, 'page': 1 + len(found) // PAGE_SIZE})
+                total, rows = listing(doc)
+                batch = dict(rows)
+                if (entry['total'] not in (None, total) or len(rows) != min(PAGE_SIZE, total - len(found))
+                        or len(batch) != len(rows) or batch.keys() & found.keys()):
+                    raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
+                entry['total'] = total
+                found.update(batch)
+                queries[query] = entry
+                self.save_catalog()
+
+        ids = {}
+        for entry in queries.values():
+            for sid, row in entry['ids'].items():
+                if sid in ids and ids[sid][:3] != row:
+                    raise ValueError('TREATY_LIST_ROW_CONFLICT')
+                previous = self.ids.get(sid)
+                revision = previous[3] if previous and previous[:2] == row[:2] else pending['day']
+                ids[sid] = [*row, revision]
+        self.active = {'day': pending['day'], 'restart': pending.get('restart', 0),
+                       'totals': {q: queries[q]['total'] for q in QUERIES}, 'ids': ids}
+        self.catalog = {'active': self.active, 'pending': None}
+        self.ids = ids
+        self.save_catalog()
+        self.prune()
+
+    def prune(self):
+        self.errors = {sid: self.errors[sid] for sid in self.ids if self.outcomes(sid)}
+        if self.errors_path.exists() or self.errors:
+            save(self.errors_path, self.errors)
+        raw_dir = self.out / 'raw'
+        if raw_dir.exists():
+            for folder in raw_dir.iterdir():
+                if folder.name not in self.ids:
+                    rmtree(folder)
+                    continue
+                keep = {self.raw_path(folder.name, lang) for lang in LANGUAGES}
+                for path in folder.iterdir():
+                    if path not in keep:
+                        path.unlink()
+
+    def record(self, sid, lang, result):
+        outcomes = {**self.outcomes(sid), lang: result}
+        withheld = []
+        if result['status'] == 'EXCLUDED':
+            for other, status in self.statuses(sid).items():
+                if status == 'SUCCESS':
+                    outcomes[other] = {'status': 'WITHHELD'}
+                    withheld.append(self.raw_path(sid, other))
+        self.errors[sid] = {'revision': self.ids[sid][3], 'languages': outcomes}
+        save(self.errors_path, self.errors)
+        for path in withheld:
+            path.unlink(missing_ok=True)
+
+    def fetch_details(self, client):
+        for sid in sorted(self.ids, key=int):
+            for lang, status in self.statuses(sid).items():
+                if status != 'PENDING':
+                    continue
+                keys = []
+                try:
+                    doc, raw = client.get('lawService.do', {'target': 'trty', 'ID': sid,
+                                                           'chrClsCd': LANGUAGES[lang]},
+                                          original=True, attempts=1)
+                    if set(doc) != {ROOT}:
+                        keys = sorted({safe_key(key) for key in doc if key != ROOT})
+                    language_record(doc, sid)
+                    rules = sorted({rule for value in strings(doc) for rule in pii_rules(value)})
+                except (ValueError, RecursionError) as exc:
+                    if budget_reason(exc):
+                        raise
+                    self.record(sid, lang, {'status': 'FAILED', 'keys': keys})
+                    continue
+                if rules:
+                    self.record(sid, lang, {'status': 'EXCLUDED', 'rules': rules})
+                elif 'EXCLUDED' in self.statuses(sid).values():
+                    self.record(sid, lang, {'status': 'WITHHELD'})
+                else:
+                    write_raw(self.raw_path(sid, lang), raw)
+
+    def release_records(self):
+        for sid, row in self.ids.items():
+            statuses = self.statuses(sid)
+            if 'PENDING' in statuses.values() or 'EXCLUDED' in statuses.values():
+                continue
+            raw, records = {}, {}
+            for lang, status in statuses.items():
+                if status == 'SUCCESS':
+                    raw[lang], records[lang] = self.read_language(sid, lang)
+            if records:
+                yield sid, raw, normalize(sid, row, records)
+
+    def counts(self):
+        pending = self.catalog['pending']
+        progress = {q: {'total': entry['total'], 'listed': len(entry['ids'])}
+                    for q, entry in pending['queries'].items()} if pending else {}
+        row = {
+            'total': len(self.ids) if self.active else None, 'listed': len(self.ids),
+            'received': 0, 'failed': 0, 'excluded': 0,
+            'remaining': len(self.ids) if self.active else None,
+            'catalog_day': self.active['day'] if self.active else None,
+            'search_totals': self.active['totals'] if self.active else {},
+            'search_progress': progress,
+            'language_status': {lang: dict.fromkeys(('SUCCESS', 'FAILED', 'EXCLUDED', 'WITHHELD', 'PENDING'), 0)
+                                for lang in LANGUAGES},
+            'english_missing': 0, 'korean_body_missing': 0,
+            'unexpected_roots': {}, 'privacy_rules': {}, 'fields': [],
+            'korean_body_lengths': {label: {'count': 0, 'with_attachments': 0} for label in LENGTH_BINS},
+        }
+        if pending:
+            row['pending_catalog_day'] = pending['day']
+        if self.run_error_path.exists():
+            error = strict_json(self.run_error_path.read_bytes())
+            if not isinstance(error, str) or error not in RUN_ERRORS:
+                raise ValueError('TREATY_RUN_ERROR_INVALID')
+            row['error'] = error
+        roots, privacy = Counter(), Counter()
+        for sid in self.ids:
+            statuses = self.statuses(sid)
+            rules = set()
+            for lang, status in statuses.items():
+                row['language_status'][lang][status] += 1
+            for outcome in self.outcomes(sid).values():
+                roots.update(outcome.get('keys', []))
+                rules.update(outcome.get('rules', []))
+            privacy.update(rules)
+            if 'PENDING' in statuses.values():
+                continue
+            row['remaining'] -= 1
+            if 'EXCLUDED' in statuses.values():
+                row['excluded'] += 1
+            elif 'SUCCESS' in statuses.values():
+                row['received'] += 1
+            else:
+                row['failed'] += 1
+
+        fields = Counter()
+        for _, _, record in self.release_records():
+            fields[(record['field_code'], record['field_name'])] += 1
+            length = record['body_length']['ko']
+            row['english_missing'] += length is not None and record['body']['en'] is None
+            if length is None:
+                continue
+            row['korean_body_missing'] += length == 0
+            bucket = row['korean_body_lengths'][length_bin(length)]
+            bucket['count'] += 1
+            bucket['with_attachments'] += any(
+                files['names'] or files['links'] for files in record['attachments'].values())
+        row['fields'] = [{'code': code, 'name': name, 'count': count}
+                         for (code, name), count in sorted(fields.items())]
+        row['unexpected_roots'], row['privacy_rules'] = dict(roots), dict(privacy)
+        return row
