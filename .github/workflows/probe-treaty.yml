@@ -1,0 +1,39 @@
+name: Probe treaty response shapes
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: law-go-kr-drf
+  cancel-in-progress: false
+  queue: max
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Offline probe and public-content checks
+        run: |
+          python -I -m unittest discover -s tests -p test_probe_treaty.py
+          python -I scripts/repo_guard.py
+      - name: Choose and check DRF egress
+        id: egress
+        uses: ./.github/actions/law-egress
+        with:
+          client-id: ${{ secrets.TS_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          exit-node: ${{ secrets.TS_EXIT_NODE }}
+      - name: Describe list and body response shapes
+        env:
+          LAW_OC: ${{ secrets.LAW_OC }}
+          HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
+        run: python scripts/probe_treaty.py
