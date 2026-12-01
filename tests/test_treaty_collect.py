@@ -170,6 +170,31 @@ class TreatyTests(unittest.TestCase):
         self.assertTrue(summaries(self.out)['trty']['complete'])
         self.assertEqual(self.run_collect([], current=next_week), ('DETAILS_ATTEMPTED', []))
 
+    def test_catalog_start_is_saved_when_ledger_is_already_full(self):
+        saturday = SATURDAY.replace(day=12)
+        sunday = SATURDAY.replace(day=13)
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                out = self.root / ('refresh' if refresh else 'initial')
+                if refresh:
+                    self.run_collect([*query_responses([]), listing('expc', []), listing('detc', [])], out=out)
+                daily = law.DailyCalls(out, 1, filename='daily-calls-extra.json')
+                with patch.object(law, 'now', return_value=saturday):
+                    daily.reserve(consume=True)
+
+                self.assertEqual(self.run_collect([], limit=1, current=saturday, out=out), ('DAILY_CALL_CAP', []))
+                self.assertEqual(TreatyCheckpoint(out).catalog['pending'],
+                                 {'day': saturday.date().isoformat(), 'queries': {}})
+
+                answers = query_responses([])
+                if not refresh:
+                    answers.extend((listing('expc', []), listing('detc', [])))
+                result, requests = self.run_collect(answers, current=sunday, out=out)
+                self.assertEqual(result, 'DETAILS_ATTEMPTED')
+                self.assertEqual([request['query'] for request in requests if request['target'] == 'trty'],
+                                 list(QUERIES))
+                self.assertEqual(TreatyCheckpoint(out).active['day'], saturday.date().isoformat())
+
     def test_bad_treaty_list_allows_other_targets_and_restarts_from_page_one(self):
         bad_pages = (treaty_list([], total=2), treaty_list(['1', '1']))
         for number, bad in enumerate(bad_pages):
