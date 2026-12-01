@@ -73,7 +73,8 @@ class Extra(unittest.TestCase):
         daily = law.DailyCalls(self.out, limit, filename='daily-calls-extra.json', ceiling=extra_daily_ceiling)
         client = law.Client(CREDENTIAL, daily=daily, transport=transport)
         client.interval = 0
-        return collect(client, self.out), transport.calls
+        with patch('bblove_extra_collect.TARGETS', tuple(SCHEMAS)):
+            return collect(client, self.out), transport.calls
 
     def test_cap_and_resume_preserve_exact_bytes_in_order(self):
         doc = detail('expc', '02')
@@ -95,7 +96,9 @@ class Extra(unittest.TestCase):
         self.assertEqual(calls, [('lawService.do', 'expc', '01'), ('lawSearch.do', 'detc', None),
                                  ('lawService.do', 'detc', '01')])
         complete = self.root / 'complete'
-        self.assertTrue(package(self.out, complete, self.root / 'scan-complete')['complete'])
+        finished = package(self.out, complete, self.root / 'scan-complete')
+        self.assertTrue(finished['targets']['expc']['complete'])
+        self.assertTrue(finished['targets']['detc']['complete'])
         (complete / 'expc.zip').write_bytes(b'wrong')
         with self.assertRaisesRegex(ValueError, 'EXTRA_RELEASE_CHECKSUM_INVALID'):
             verify(complete)
