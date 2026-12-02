@@ -8,7 +8,8 @@ import zipfile
 import test_extra_collect as extra
 from test_extra_collect import CREDENTIAL, Transport, detail, listing, law, raw_bytes
 from bblove_extra_collect import collect
-from bblove_treaty_collect import LANGUAGES, LENGTH_BINS, QUERIES, TreatyCheckpoint
+from bblove_treaty_collect import (LANGUAGES, LENGTH_BINS, MAX_SHAPE_PATHS, MULTILATERAL_ROOT,
+                                  QUERIES, ROOT, TreatyCheckpoint)
 from collect_extra import main, package, report, summaries, verify
 from extra_release_resume import latest_release, restore
 
@@ -29,7 +30,7 @@ def query_responses(*groups):
     return [treaty_list(group) for group in (*groups, *([[]] * (len(QUERIES) - len(groups))))]
 
 
-def treaty(sid, body, attachments=None, *, field=True):
+def treaty(sid, body, attachments=None, *, field=True, root=ROOT):
     doc = {'조약내용': {'조약내용': body},
            '조약기본정보': {'조약일련번호': sid, '조약번호': '가-42', '조약명_한글': '가상 조약',
                       '조약명_영문': 'Sample treaty', '조약구분코드': 1, '서명일자': '20191201'}}
@@ -38,7 +39,7 @@ def treaty(sid, body, attachments=None, *, field=True):
                       '양자조약분야코드': 'TA', '양자조약분야명': '조세'}
     if attachments is not None:
         doc['첨부파일'] = attachments
-    return {'BothTrtyService': doc}
+    return {root: doc}
 
 
 class TreatyTransport(Transport):
@@ -131,6 +132,116 @@ class TreatyTests(unittest.TestCase):
         self.assertEqual(row['failed'], 1)
         self.assertFalse(cp.raw_path(ids[-1], 'ko').exists())
         self.assertFalse(cp.raw_path(ids[-1], 'en').exists())
+
+    def test_multilateral_detail_uses_same_fields_and_preserves_root(self):
+        korean = treaty('1', '다자조약', field=False, root=MULTILATERAL_ROOT)
+        english = treaty('1', 'Multilateral treaty', field=False, root=MULTILATERAL_ROOT)
+        self.run_collect([*query_responses(['1']), korean, english, listing('expc', []), listing('detc', [])])
+        dest = self.root / 'release'
+        row = package(self.out, dest, self.root / 'scan')['targets']['trty']
+        self.assertTrue(row['complete'])
+        self.assertEqual(row['unexpected_shapes'], [])
+        self.assertEqual(row['unexpected_roots'], {})
+        with zipfile.ZipFile(dest / 'trty.zip') as bundle:
+            record = json.loads(bundle.read('records.jsonl'))
+            self.assertEqual(bundle.read('raw/1/ko.json'), raw_bytes(korean))
+        self.assertEqual(record['root'], MULTILATERAL_ROOT)
+        self.assertEqual(record['body'], {'ko': '다자조약', 'en': 'Multilateral treaty'})
+        self.assertEqual([record[key] for key in ('field_code', 'field_name', 'country_ko', 'country_code')],
+                         ['', '', '', ''])
+
+    def test_wrong_multilateral_shape_reports_only_bounded_key_paths(self):
+        wrong = {MULTILATERAL_ROOT: {
+            '다른위치': [{'문서본문': 'private payload value', '세부': {'이름': 'private nested value'}}],
+            **{f'키{i:02}': 'omitted value' for i in range(100)},
+        }}
+        missing_identity = treaty('1', 'unverified body', root=MULTILATERAL_ROOT)
+        del missing_identity[MULTILATERAL_ROOT]['조약기본정보']['조약일련번호']
+        self.run_collect([*query_responses(['1']), wrong, missing_identity,
+                          listing('expc', []), listing('detc', [])])
+        dest = self.root / 'release'
+        row = package(self.out, dest, self.root / 'scan')['targets']['trty']
+        cp = TreatyCheckpoint(self.out)
+        self.assertEqual(cp.statuses('1'), {'ko': 'FAILED', 'en': 'FAILED'})
+        self.assertFalse((cp.out / 'raw').exists())
+        self.assertEqual(row['unexpected_roots'], {MULTILATERAL_ROOT: 2})
+        self.assertEqual(len(row['unexpected_shapes']), MAX_SHAPE_PATHS)
+        self.assertIn(f'{MULTILATERAL_ROOT}.다른위치.세부.이름', row['unexpected_shapes'])
+        self.assertIn(f'{MULTILATERAL_ROOT}.조약내용.조약내용', row['unexpected_shapes'])
+        for path in (dest / 'manifest.json', cp.errors_path):
+            text = path.read_text()
+            for value in ('private payload value', 'private nested value', 'omitted value', 'unverified body'):
+                self.assertNotIn(value, text)
+        self.assertEqual(self.run_collect([], current=SATURDAY.replace(day=6)), ('DETAILS_ATTEMPTED', []))
+
+    def test_legacy_multilateral_failures_retry_once_after_restore(self):
+        self.run_collect([*query_responses(['1']), treaty('1', '한글'),
+                          {MULTILATERAL_ROOT: {}}, listing('expc', []), listing('detc', [])])
+        checkpoint = TreatyCheckpoint(self.out)
+        checkpoint.record('1', 'en', {'status': 'FAILED', 'keys': [MULTILATERAL_ROOT]})
+        dest = self.root / 'legacy'
+        manifest = package(self.out, dest, self.root / 'legacy-scan')
+        del manifest['targets']['trty']['unexpected_shapes']
+        law.save(dest / 'manifest.json', manifest)
+        after = SATURDAY.replace(day=6)
+        invalid = {MULTILATERAL_ROOT: {'다른위치': '본문'}}
+        for name, response, status in (
+                ('success', treaty('1', 'English', root=MULTILATERAL_ROOT), 'SUCCESS'),
+                ('failure', invalid, 'FAILED')):
+            with self.subTest(status=status):
+                out = self.root / name
+                self.assertEqual(restore(out, dest, TAG, verify, summaries)['trty'], f'Release {TAG}')
+                result, requests = self.run_collect([response], current=after, out=out)
+                self.assertEqual(result, 'DETAILS_ATTEMPTED')
+                self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests], [('1', LANGUAGES['en'])])
+                self.assertEqual(TreatyCheckpoint(out).statuses('1'), {'ko': 'SUCCESS', 'en': status})
+                self.assertEqual(restore(out, dest, TAG, verify, summaries)['trty'], '캐시')
+                self.assertEqual(self.run_collect([], current=after, out=out), ('DETAILS_ATTEMPTED', []))
+
+                refreshed = self.root / f'{name}-refreshed'
+                package(out, refreshed, self.root / f'{name}-scan')
+                stale = self.root / f'{name}-stale'
+                restore(stale, dest, TAG, verify, summaries)
+                self.assertEqual(restore(stale, refreshed, TAG, verify, summaries)['trty'], f'Release {TAG}')
+                self.assertEqual(self.run_collect([], current=after, out=stale), ('DETAILS_ATTEMPTED', []))
+
+    def test_restore_preserves_privacy_exclusion_after_multilateral_retry(self):
+        ids = [str(i) for i in range(1, 22)]
+        self.run_collect([*query_responses(ids), treaty('1', '한글'), {MULTILATERAL_ROOT: {}},
+                          *(treaty(sid, 'Text') for sid in ids[1:] for _ in LANGUAGES),
+                          listing('expc', []), listing('detc', [])])
+        checkpoint = TreatyCheckpoint(self.out)
+        checkpoint.record('1', 'en', {'status': 'FAILED', 'keys': [MULTILATERAL_ROOT]})
+        old = self.root / 'old'
+        self.assertEqual(package(self.out, old, self.root / 'old-scan')['targets']['trty']['received'], 21)
+
+        pii = treaty('1', 'user@example.invalid', root=MULTILATERAL_ROOT)
+        result, requests = self.run_collect([pii], current=SATURDAY.replace(day=6))
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests], [('1', LANGUAGES['en'])])
+        refreshed = self.root / 'refreshed'
+        row = package(self.out, refreshed, self.root / 'new-scan')['targets']['trty']
+        self.assertEqual((row['received'], row['excluded'], row['halted']), (20, 1, False))
+        refreshed_tag = 'extra-20261206-r2-a1-partial'
+
+        self.assertEqual(restore(self.out, old, TAG, verify, summaries)['trty'], '캐시')
+        self.assert_privacy_outcomes(self.out)
+        for legacy_failure in (True, False):
+            with self.subTest(legacy_failure=legacy_failure):
+                stale = self.root / f'stale-{legacy_failure}'
+                self.assertEqual(restore(stale, old, TAG, verify, summaries)['trty'], f'Release {TAG}')
+                if not legacy_failure:
+                    # Compare privacy decisions directly when neither side has a retry left.
+                    TreatyCheckpoint(stale).record('1', 'en', {'status': 'FAILED', 'keys': []})
+                sources = restore(stale, refreshed, refreshed_tag, verify, summaries)
+                self.assertEqual(sources['trty'], f'Release {refreshed_tag}')
+                self.assert_privacy_outcomes(stale)
+
+    def assert_privacy_outcomes(self, out):
+        checkpoint = TreatyCheckpoint(out)
+        self.assertEqual(checkpoint.statuses('1'), {'ko': 'WITHHELD', 'en': 'EXCLUDED'})
+        for lang in LANGUAGES:
+            self.assertFalse(checkpoint.raw_path('1', lang).exists())
 
     def test_cap_midnight_and_published_pending_language_resume(self):
         before = datetime(2026, 12, 5, 23, 59, tzinfo=law.KST)
@@ -308,7 +419,7 @@ class TreatyTests(unittest.TestCase):
         path = self.root / 'summary'
         with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(path)}), patch(
                 'collect_extra.download_and_restore', side_effect=ValueError('EXTRA_RELEASE_CHECKSUM_INVALID')), patch(
-                'collect_extra.Client') as client, patch('builtins.print') as output:
+                'collect_extra.ExtraClient') as client, patch('builtins.print') as output:
             self.assertEqual(main(['resume', '--out', str(cache)]), 1)
         client.assert_not_called()
         output.assert_called_once_with('RESUME_SOURCE_INVALID')

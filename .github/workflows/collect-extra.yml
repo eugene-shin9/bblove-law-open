@@ -12,7 +12,7 @@ jobs:
   collect:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 130
     permissions:
       contents: write
       id-token: write
@@ -57,7 +57,8 @@ jobs:
           exit-node: ${{ secrets.TS_EXIT_NODE }}
       - name: Collect extra targets
         id: collect
-        timeout-minutes: 62
+        # 3,000 × 1 s + 2,400 s (client budget) + 5 min to settle and report the ledger.
+        timeout-minutes: 95
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
           HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
