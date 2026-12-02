@@ -3,15 +3,48 @@ from dataclasses import dataclass
 from datetime import date
 from html import unescape
 import re
+import time
 
 from bblove_committee_release import gate
-from bblove_law_all import budget_reason, save, write_raw
+from bblove_law_all import Client, budget_reason, save, write_raw
 from bblove_precedent_collect import save_manifest
 from bblove_storage import strict_json
 
 
 PAGE_SIZE = 100
-EXTRA_DAILY_LIMITS = (300, 300, 200, 1000, 1500, 1500, 1500)
+EXTRA_DAILY_LIMITS = (2000, 2000, 2000, 3000, 3000, 3000, 3000)
+REQUEST_INTERVAL_SECONDS = 1
+# 3,000 calls × 1 s + 2,400 s for slow responses, retries and the last request's deadline reserve.
+COLLECTION_SECONDS = 5400
+
+
+class ExtraClient(Client):
+    """Serial extra collection using the shared transport, retries and ledger."""
+
+    def __init__(self, credential, seconds=COLLECTION_SECONDS, **kwargs):
+        # Use the extra deadline while keeping the shared client's admission checks.
+        super().__init__(credential, seconds=0, interval=REQUEST_INTERVAL_SECONDS, **kwargs)
+        self.deadline += min(seconds, COLLECTION_SECONDS)
+
+    def get(self, endpoint, params, *, original=False, attempts=4):
+        self.local.attempt = 0
+        return super().get(endpoint, params, original=original, attempts=attempts)
+
+    def _admit(self):
+        if self.local.attempt:
+            # The shared client also keeps its own 1/2/4 s backoff and HTTP cooldown.
+            retry_delay = REQUEST_INTERVAL_SECONDS * 2 ** self.local.attempt
+            self.cooldown_until = max(self.cooldown_until, self.local.transport_end + retry_delay)
+        super()._admit()
+        self.local.attempt += 1
+        self.local.transport_end = self.local.last
+
+    def _transport(self, request, timeout):
+        self.local.last = time.monotonic()
+        try:
+            return super()._transport(request, timeout)
+        finally:
+            self.local.transport_end = time.monotonic()
 
 
 @dataclass(frozen=True)

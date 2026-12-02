@@ -186,8 +186,8 @@ class DailyCalls:
 class GitHubDailyCalls:
     """Keep the reservation across hosted runners even if a checkpoint cannot be saved."""
     TAG = 'collector-daily-calls'
-    # Reserve the separate Worker (1000) and D1 (100) shares under the 5000-key limit.
-    PUBLIC_COMBINED_LIMIT = 5000 - 1000 - 100
+    # Self-imposed safety ceiling: with the Worker (1,000) and precedent D1 (100), at most 8,000/day.
+    PUBLIC_COMBINED_LIMIT = 6900
 
     def __init__(self, repository, commit, token, *, tag=TAG, ceiling=law_daily_ceiling):
         self.TAG = tag

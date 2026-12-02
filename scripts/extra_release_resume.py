@@ -12,6 +12,7 @@ from bblove_extra_collect import TARGETS, open_checkpoint
 from bblove_law_all import save, write_raw
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import MAX_BYTES
+from bblove_treaty_collect import legacy_multilateral_failure
 
 
 TAG = re.compile(r'extra-[0-9]{8}-r[0-9]+-a[0-9]+(?:-partial)?')
@@ -141,16 +142,21 @@ def validate_target(cp, target, row, modern):
 def score(cp, target):
     if target == 'trty':
         row = cp.counts()
-        saved = sum(counts['SUCCESS'] for counts in row['language_status'].values())
+        language_counts = row['language_status'].values()
+        saved = sum(counts['SUCCESS'] for counts in language_counts)
+        privacy_decisions = sum(counts['EXCLUDED'] + counts['WITHHELD'] for counts in language_counts)
         processed = sum(sum(n for status, n in counts.items() if status != 'PENDING')
-                        for counts in row['language_status'].values())
+                        for counts in language_counts)
         pending = cp.catalog['pending']
         progress = sum(len(entry['ids']) + 1 for entry in pending['queries'].values()) if pending else 0
+        retries_left = sum(legacy_multilateral_failure(result) for sid in cp.ids
+                           for result in cp.outcomes(sid).values())
         generation = pending or cp.active or {}
         # Detail counts describe the active catalog. A pending refresh has a
         # different date and may still carry more old documents than its replacement.
+        # Within one generation, a privacy decision can remove previously saved originals.
         return (generation.get('day', ''), generation.get('restart', 0),
-                row['catalog_day'] or '', saved, processed, progress)
+                row['catalog_day'] or '', -retries_left, privacy_decisions, saved, processed, progress)
     return len(seeded_paths(cp)), len(cp.errors), cp.listed, len(cp.ids)
 
 
@@ -182,6 +188,8 @@ def restore(out, source, tag, verify, summaries):
                             if k not in ('file', 'count', 'sha256')}
                 if expected.get('search_progress') and 'pending_catalog_day' not in expected:
                     expected['pending_catalog_day'] = staged[target].get('pending_catalog_day')
+                if target == 'trty':
+                    expected.setdefault('unexpected_shapes', [])
                 if staged[target] != expected:
                     raise ValueError('EXTRA_RESUME_STATE_INVALID')
 

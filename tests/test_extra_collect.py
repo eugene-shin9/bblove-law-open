@@ -1,7 +1,7 @@
 import io
 import json
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 import sys
 import tempfile
@@ -14,7 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / part) for part in ('src', 'scripts')]
 
 import bblove_law_all as law
-from bblove_extra_collect import Checkpoint, SCHEMAS, collect, extra_daily_ceiling
+from bblove_admrul import admrul_daily_ceiling
+from bblove_extra_collect import (COLLECTION_SECONDS, REQUEST_INTERVAL_SECONDS, Checkpoint,
+                                 ExtraClient, SCHEMAS, collect, extra_daily_ceiling)
+from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
 from collect_extra import package, summaries, verify
 
@@ -114,6 +117,49 @@ class Extra(unittest.TestCase):
             result, calls = self.run_collect([detail('expc', '01'), listing('detc', [])], limit=2)
             self.assertEqual((result, len(calls)), ('DETAILS_ATTEMPTED', 2))
 
+    def test_extra_request_spacing_and_retry_backoff(self):
+        transport = Transport([{}, *([b'not json'] * 3), {}])
+        starts = []
+        moment = 100.0
+
+        def advance(seconds):
+            nonlocal moment
+            moment += seconds
+
+        def send(request, timeout):
+            starts.append(moment)
+            return transport(request, timeout)
+
+        with patch.object(law.time, 'monotonic', side_effect=lambda: moment), \
+                patch.object(law.time, 'sleep', side_effect=advance):
+            client = ExtraClient(CREDENTIAL, transport=send)
+            self.assertEqual(client.interval, REQUEST_INTERVAL_SECONDS)
+            self.assertEqual(client.interval, 1)
+            self.assertEqual(client.deadline - moment, COLLECTION_SECONDS)
+            self.assertGreater(COLLECTION_SECONDS, 3000 * client.interval + 32)
+            client.get('lawSearch.do', {'target': 'expc'})
+            client.get('lawService.do', {'target': 'expc', 'ID': '01'})
+        self.assertEqual(starts, [100, 101, 103, 107, 115])
+
+    def test_time_budget_resumes_without_requesting_saved_details(self):
+        transport = Transport([listing('expc', ['01', '02']), detail('expc', '02')])
+        moment = 100.0
+
+        def advance(seconds):
+            nonlocal moment
+            moment += seconds
+
+        with patch.object(law.time, 'monotonic', side_effect=lambda: moment), \
+                patch.object(law.time, 'sleep', side_effect=advance), \
+                patch('bblove_extra_collect.TARGETS', tuple(SCHEMAS)):
+            client = ExtraClient(CREDENTIAL, seconds=34, transport=transport)
+            self.assertEqual(collect(client, self.out), 'COLLECTION_BUDGET_EXHAUSTED')
+        self.assertEqual(transport.calls, [('lawSearch.do', 'expc', None), ('lawService.do', 'expc', '02')])
+        self.assertEqual(Checkpoint(self.out, 'expc').counts()['failed'], 0)
+        result, calls = self.run_collect([detail('expc', '01'), listing('detc', [])])
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual(calls, [('lawService.do', 'expc', '01'), ('lawSearch.do', 'detc', None)])
+
     def test_list_count_mismatch_with_full_page_then_duplicate(self):
         with patch('bblove_extra_collect.PAGE_SIZE', 1):
             with self.assertRaisesRegex(ValueError, 'EXTRA_CATALOG_TOTAL_MISMATCH'):
@@ -150,22 +196,25 @@ class Extra(unittest.TestCase):
         monday = date(2026, 11, 30)
         with patch.dict(os.environ, {'EXTRA_DAILY_CALLS': '3500', 'GITHUB_ACTIONS': 'false'}):
             daily = law.collector_daily_calls(self.out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
-            self.assertEqual(daily.limit_on(monday), 300)
+            self.assertEqual(daily.limit_on(monday), 2000)
             self.assertEqual(daily.path.name, 'daily-calls-extra.json')
         with patch.dict(os.environ, {'EXTRA_DAILY_CALLS': '50', 'GITHUB_ACTIONS': 'false'}):
             daily = law.collector_daily_calls(self.out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
             self.assertEqual(daily.limit_on(monday), 50)
+        # MOLEG publishes no numerical daily limit. This is our own safety ceiling.
         for d in range(7):
             day = monday + timedelta(days=d)
-            others = (3500 if d < 3 else 0) + (300, 100, 300, 3000, 3000, 3000, 3000)[d] + 300
-            self.assertLessEqual(others + (500 if d in (2, 3) else 0) + extra_daily_ceiling(day), 4800)
+            others = (law.law_daily_ceiling(day) if d < 3 else 0)
+            others += precedent_daily_ceiling(day) + admrul_daily_ceiling(day)
+            self.assertEqual(extra_daily_ceiling(day), 2000 if d < 3 else 3000)
+            self.assertLessEqual(others + (500 if d in (2, 3) else 0) + extra_daily_ceiling(day), 6900)
 
     def test_public_ledger_reserves_upper_bound_across_delayed_and_manual_runs(self):
         thursday = datetime(2026, 12, 3, 13, tzinfo=law.KST)
         remote = law.GitHubDailyCalls('eugene-shin9/bblove-law-open', 'fixture-ref', 'fixture-token',
                                      tag='collector-daily-calls-extra', ceiling=extra_daily_ceiling)
-        daily = law.DailyCalls(self.out, 1000, remote, ceiling=extra_daily_ceiling)
-        peer_values = dict(zip(remote.peers, (2599, 0, 800)))
+        daily = law.DailyCalls(self.out, extra_daily_ceiling, remote, ceiling=extra_daily_ceiling)
+        peer_values = dict(zip(remote.peers, (3500, 2600, 299)))
         with patch.object(law, 'now', return_value=thursday), \
                 patch.object(remote, 'lookup', side_effect=lambda _, tag=None, **kw: (None, peer_values.get(tag, 0))), \
                 patch.object(remote, 'publish', return_value='fixture-tag') as publish:
@@ -175,6 +224,47 @@ class Extra(unittest.TestCase):
                 daily.reserve(consume=True)
             self.assertEqual(daily.report(), 1)
             publish.assert_called_once_with(thursday.date(), 1, None)
+
+    def test_public_ledger_grants_full_budget_in_kst_schedule_order(self):
+        ledger = law.GitHubDailyCalls
+        monday = date(2026, 11, 30)
+        published = {}
+
+        def lookup(remote, day, *, tag=None, ceiling=None):
+            tag = tag or remote.TAG
+            return (tag, published[day, tag]) if (day, tag) in published else (None, 0)
+
+        def publish(remote, day, calls, previous):
+            published[day, remote.TAG] = calls
+            return remote.TAG
+
+        with patch.object(ledger, 'lookup', autospec=True, side_effect=lookup), \
+                patch.object(ledger, 'publish', autospec=True, side_effect=publish):
+            for weekday, precedent_limit in enumerate((300, 100, 300, 3000, 3000, 3000, 3000)):
+                day = monday + timedelta(days=weekday)
+                with self.subTest(day=day):
+                    schedule = []
+                    if weekday < 3:
+                        schedule.append((time(1, 20), '', law.law_daily_ceiling, 3500))
+                    if weekday == 1:
+                        schedule.append((time(2, 40), '-admrul', admrul_daily_ceiling, 300))
+                    schedule.extend((
+                        (time(13, 15), '-extra', extra_daily_ceiling, 2000 if weekday < 3 else 3000),
+                        (time(22, 40), '-prec', precedent_daily_ceiling, precedent_limit),
+                    ))
+                    for start, suffix, ceiling, expected in schedule:
+                        tag = ledger.TAG + suffix
+                        remote = ledger('eugene-shin9/bblove-law-open', 'fixture-ref', 'fixture-token',
+                                        tag=tag, ceiling=ceiling)
+                        daily = law.DailyCalls(self.out / tag, ceiling, remote, ceiling=ceiling)
+                        with patch.object(law, 'now', return_value=datetime.combine(day, start, law.KST)):
+                            daily.reserve(expected)
+                        self.assertEqual(daily.effective_limit(day), expected, tag)
+                        remote.record(day, expected)
+                        remote.settle()
+                    history = 500 if weekday in (2, 3) else 0
+                    self.assertLessEqual(sum(published[day, ledger.TAG + suffix]
+                                             for _, suffix, _, _ in schedule) + history, 6900)
 
 
 if __name__ == '__main__':
