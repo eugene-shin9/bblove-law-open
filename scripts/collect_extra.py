@@ -13,8 +13,9 @@ import zipfile
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'src')]
 
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
-from bblove_extra_collect import SCHEMAS, TARGETS, collect, extra_daily_ceiling, open_checkpoint
-from bblove_law_all import (Client, collector_daily_calls, finish_daily_calls,
+from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_PUBLIC_COMBINED_LIMIT, SCHEMAS, TARGETS,
+                                 ExtraClient, collect, extra_daily_ceiling, open_checkpoint)
+from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
 from bblove_treaty_collect import RUN_ERRORS
@@ -150,13 +151,21 @@ def verify(dest):
     return manifest
 
 
+def extra_daily_calls(out):
+    daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
+    if daily.remote is not None:
+        # Use the new combined budget only when extra checks its peers' reservations.
+        daily.remote.PUBLIC_COMBINED_LIMIT = EXTRA_PUBLIC_COMBINED_LIMIT
+    return daily
+
+
 def run_collection(out, seconds):
     credential = os.environ.get('LAW_OC', '')
     if not credential:
         raise ValueError('LAW_OC_NOT_AVAILABLE')
-    daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
+    daily = extra_daily_calls(out)
     try:
-        client = Client(credential, seconds=seconds, daily=daily)
+        client = ExtraClient(credential, seconds=seconds, daily=daily)
         attempts = {}
         reason = collect(client, out, attempts=attempts)
         counted = sum(sum(counts.values()) for counts in attempts.values())
@@ -218,7 +227,7 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, default=Path('auto/extra-collection'))
     parser.add_argument('--dest', type=Path, default=Path('release-extra'))
     parser.add_argument('--scan-dir', type=Path, default=Path('auto/extra-release-scan'))
-    parser.add_argument('--seconds', type=int, default=3500)
+    parser.add_argument('--seconds', type=int, default=COLLECTION_SECONDS)
     args = parser.parse_args(argv)
     try:
         if args.action == 'resume':

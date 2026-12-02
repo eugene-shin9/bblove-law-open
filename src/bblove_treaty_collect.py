@@ -15,7 +15,9 @@ LANGUAGES = {'ko': '010202', 'en': '010203'}
 REFRESH_WEEKDAY = 5  # Saturday, KST
 PAGE_SIZE = 100
 ROOT = 'BothTrtyService'
+MULTILATERAL_ROOT = 'MultTrtyService'
 SERIAL = '조약일련번호'
+MAX_SHAPE_PATHS = 60
 LENGTH_BINS = ('0', '1-999', '1000-4999', '5000-19999', '20000+')
 SAFE_KEY = re.compile(r'[A-Za-z가-힣_][A-Za-z가-힣0-9_ -]{0,63}')
 OMITTED_KEY = '(키 생략)'
@@ -29,6 +31,30 @@ RUN_ERRORS = frozenset((
 
 def safe_key(key):
     return key if SAFE_KEY.fullmatch(key) and not pii_rules(key) else OMITTED_KEY
+
+
+def key_paths(doc):
+    def walk(node, parent):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                path = (*parent, safe_key(key))
+                yield '.'.join(path)
+                yield from walk(value, path)
+        elif isinstance(node, list):
+            for item in node:
+                yield from walk(item, parent)
+
+    paths = set()
+    for path in walk(doc, ()):
+        paths.add(path)
+        if len(paths) == MAX_SHAPE_PATHS:
+            break
+    return sorted(paths)
+
+
+def legacy_multilateral_failure(result):
+    return (result.get('status') == 'FAILED' and MULTILATERAL_ROOT in result.get('keys', ())
+            and 'paths' not in result)
 
 
 def field(row, key):
@@ -67,18 +93,21 @@ def attachment_list(row, key):
 
 
 def language_record(doc, sid):
-    if set(doc) != {ROOT}:
+    root = next(iter(doc), None)
+    if len(doc) != 1 or root not in (ROOT, MULTILATERAL_ROOT):
         raise ValueError('TREATY_ROOT_INVALID')
-    treaty = object_at(doc, ROOT)
+    treaty = object_at(doc, root)
     body = object_at(treaty, '조약내용').get('조약내용')
     if not isinstance(body, str):
         raise ValueError('TREATY_BODY_MISSING')
     basic = optional_object(treaty, '조약기본정보')
-    if basic.get(SERIAL) not in (None, '') and serial(basic[SERIAL]) != sid:
+    identity = basic.get(SERIAL)
+    if (root == MULTILATERAL_ROOT or identity not in (None, '')) and serial(identity) != sid:
         raise ValueError('TREATY_DETAIL_IDENTITY')
     info = optional_object(treaty, '추가정보')
     files = optional_object(treaty, '첨부파일')
     return {
+        'root': root,
         'number': field(basic, '조약번호'),
         'title_ko': field(basic, '조약명_한글'),
         'title_en': field(basic, '조약명_영문'),
@@ -105,6 +134,7 @@ def normalize(sid, row, records):
     normalized['gazette'] = normalized['gazette'] or row[1]
     body = {lang: records[lang]['body'] if lang in records else None for lang in LANGUAGES}
     return dict(normalized, id=sid, target='trty', kind_name=row[2], body=body,
+                root=next(records[lang]['root'] for lang in LANGUAGES if lang in records),
                 body_length={lang: len(text) if text is not None else None for lang, text in body.items()},
                 attachments={lang: records[lang]['attachments'] if lang in records else {'names': [], 'links': []}
                              for lang in LANGUAGES})
@@ -162,12 +192,17 @@ class TreatyCheckpoint:
             serial(sid)
             date.fromisoformat(outcome['revision'])
             for lang, result in outcome['languages'].items():
+                paths = result.get('paths', [])
                 if (lang not in LANGUAGES or result['status'] not in ('FAILED', 'EXCLUDED', 'WITHHELD')
                         or (result['status'] == 'WITHHELD' and not
                             any(x['status'] == 'EXCLUDED' for x in outcome['languages'].values()))
                         or (result['status'] == 'EXCLUDED' and
                             (not result['rules'] or set(result['rules']) - PATTERNS.keys()))
-                        or any(key != OMITTED_KEY and safe_key(key) != key for key in result.get('keys', []))):
+                        or any(key != OMITTED_KEY and safe_key(key) != key for key in result.get('keys', []))
+                        or not isinstance(paths, list) or len(paths) > MAX_SHAPE_PATHS
+                        or any(not isinstance(path, str) or any(
+                            key != OMITTED_KEY and safe_key(key) != key for key in path.split('.'))
+                               for path in paths)):
                     raise ValueError('TREATY_CHECKPOINT_OUTCOME_INVALID')
 
     @staticmethod
@@ -201,7 +236,9 @@ class TreatyCheckpoint:
                 for lang in LANGUAGES}
 
     def details_pending(self):
-        return any('PENDING' in self.statuses(sid).values() for sid in self.ids)
+        return any('PENDING' in self.statuses(sid).values() or
+                   any(legacy_multilateral_failure(result) for result in self.outcomes(sid).values())
+                   for sid in self.ids)
 
     def save_catalog(self):
         save(self.catalog_path, self.catalog)
@@ -292,31 +329,55 @@ class TreatyCheckpoint:
         for path in withheld:
             path.unlink(missing_ok=True)
 
+    def clear_failure(self, sid, lang):
+        outcome = self.errors[sid]
+        del outcome['languages'][lang]
+        if not outcome['languages']:
+            del self.errors[sid]
+        save(self.errors_path, self.errors)
+
     def fetch_details(self, client):
         for sid in sorted(self.ids, key=int):
             for lang, status in self.statuses(sid).items():
-                if status != 'PENDING':
+                retry = legacy_multilateral_failure(self.outcomes(sid).get(lang, {}))
+                if status != 'PENDING' and not retry:
                     continue
-                keys = []
+                path = self.raw_path(sid, lang)
+                if retry and path.is_file():
+                    # Recover an original saved just before a previous run stopped.
+                    if 'EXCLUDED' in self.statuses(sid).values():
+                        self.record(sid, lang, {'status': 'WITHHELD'})
+                        path.unlink()
+                    else:
+                        self.clear_failure(sid, lang)
+                    continue
+                failure = {'status': 'FAILED', 'keys': []}
                 try:
                     doc, raw = client.get('lawService.do', {'target': 'trty', 'ID': sid,
                                                            'chrClsCd': LANGUAGES[lang]},
                                           original=True, attempts=1)
-                    if set(doc) != {ROOT}:
-                        keys = sorted({safe_key(key) for key in doc if key != ROOT})
-                    language_record(doc, sid)
+                    try:
+                        language_record(doc, sid)
+                    except ValueError:
+                        failure['keys'] = sorted({safe_key(key) for key in doc if key != ROOT})
+                        if MULTILATERAL_ROOT in doc:
+                            failure['paths'] = []
+                            failure['paths'] = key_paths(doc)
+                        raise
                     rules = sorted({rule for value in strings(doc) for rule in pii_rules(value)})
                 except (ValueError, RecursionError) as exc:
                     if budget_reason(exc):
                         raise
-                    self.record(sid, lang, {'status': 'FAILED', 'keys': keys})
+                    self.record(sid, lang, failure)
                     continue
                 if rules:
                     self.record(sid, lang, {'status': 'EXCLUDED', 'rules': rules})
                 elif 'EXCLUDED' in self.statuses(sid).values():
                     self.record(sid, lang, {'status': 'WITHHELD'})
                 else:
-                    write_raw(self.raw_path(sid, lang), raw)
+                    write_raw(path, raw)
+                    if retry:
+                        self.clear_failure(sid, lang)
 
     def release_records(self):
         for sid, row in self.ids.items():
@@ -344,7 +405,7 @@ class TreatyCheckpoint:
             'language_status': {lang: dict.fromkeys(('SUCCESS', 'FAILED', 'EXCLUDED', 'WITHHELD', 'PENDING'), 0)
                                 for lang in LANGUAGES},
             'english_missing': 0, 'korean_body_missing': 0,
-            'unexpected_roots': {}, 'privacy_rules': {}, 'fields': [],
+            'unexpected_roots': {}, 'unexpected_shapes': [], 'privacy_rules': {}, 'fields': [],
             'korean_body_lengths': {label: {'count': 0, 'with_attachments': 0} for label in LENGTH_BINS},
         }
         if pending:
@@ -355,6 +416,7 @@ class TreatyCheckpoint:
                 raise ValueError('TREATY_RUN_ERROR_INVALID')
             row['error'] = error
         roots, privacy = Counter(), Counter()
+        shapes = set()
         for sid in self.ids:
             statuses = self.statuses(sid)
             rules = set()
@@ -362,6 +424,7 @@ class TreatyCheckpoint:
                 row['language_status'][lang][status] += 1
             for outcome in self.outcomes(sid).values():
                 roots.update(outcome.get('keys', []))
+                shapes.update(outcome.get('paths', ()))
                 rules.update(outcome.get('rules', []))
             privacy.update(rules)
             if 'PENDING' in statuses.values():
@@ -389,4 +452,5 @@ class TreatyCheckpoint:
         row['fields'] = [{'code': code, 'name': name, 'count': count}
                          for (code, name), count in sorted(fields.items())]
         row['unexpected_roots'], row['privacy_rules'] = dict(roots), dict(privacy)
+        row['unexpected_shapes'] = sorted(shapes)[:MAX_SHAPE_PATHS]
         return row
