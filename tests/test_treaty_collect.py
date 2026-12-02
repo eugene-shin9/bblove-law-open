@@ -205,6 +205,44 @@ class TreatyTests(unittest.TestCase):
                 self.assertEqual(restore(stale, refreshed, TAG, verify, summaries)['trty'], f'Release {TAG}')
                 self.assertEqual(self.run_collect([], current=after, out=stale), ('DETAILS_ATTEMPTED', []))
 
+    def test_restore_preserves_privacy_exclusion_after_multilateral_retry(self):
+        ids = [str(i) for i in range(1, 22)]
+        self.run_collect([*query_responses(ids), treaty('1', '한글'), {MULTILATERAL_ROOT: {}},
+                          *(treaty(sid, 'Text') for sid in ids[1:] for _ in LANGUAGES),
+                          listing('expc', []), listing('detc', [])])
+        checkpoint = TreatyCheckpoint(self.out)
+        checkpoint.record('1', 'en', {'status': 'FAILED', 'keys': [MULTILATERAL_ROOT]})
+        old = self.root / 'old'
+        self.assertEqual(package(self.out, old, self.root / 'old-scan')['targets']['trty']['received'], 21)
+
+        pii = treaty('1', 'user@example.invalid', root=MULTILATERAL_ROOT)
+        result, requests = self.run_collect([pii], current=SATURDAY.replace(day=6))
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests], [('1', LANGUAGES['en'])])
+        refreshed = self.root / 'refreshed'
+        row = package(self.out, refreshed, self.root / 'new-scan')['targets']['trty']
+        self.assertEqual((row['received'], row['excluded'], row['halted']), (20, 1, False))
+        refreshed_tag = 'extra-20261206-r2-a1-partial'
+
+        self.assertEqual(restore(self.out, old, TAG, verify, summaries)['trty'], '캐시')
+        self.assert_privacy_outcomes(self.out)
+        for legacy_failure in (True, False):
+            with self.subTest(legacy_failure=legacy_failure):
+                stale = self.root / f'stale-{legacy_failure}'
+                self.assertEqual(restore(stale, old, TAG, verify, summaries)['trty'], f'Release {TAG}')
+                if not legacy_failure:
+                    # Compare privacy decisions directly when neither side has a retry left.
+                    TreatyCheckpoint(stale).record('1', 'en', {'status': 'FAILED', 'keys': []})
+                sources = restore(stale, refreshed, refreshed_tag, verify, summaries)
+                self.assertEqual(sources['trty'], f'Release {refreshed_tag}')
+                self.assert_privacy_outcomes(stale)
+
+    def assert_privacy_outcomes(self, out):
+        checkpoint = TreatyCheckpoint(out)
+        self.assertEqual(checkpoint.statuses('1'), {'ko': 'WITHHELD', 'en': 'EXCLUDED'})
+        for lang in LANGUAGES:
+            self.assertFalse(checkpoint.raw_path('1', lang).exists())
+
     def test_cap_midnight_and_published_pending_language_resume(self):
         before = datetime(2026, 12, 5, 23, 59, tzinfo=law.KST)
         after = datetime(2026, 12, 6, 0, 0, tzinfo=law.KST)

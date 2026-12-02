@@ -13,7 +13,7 @@ import zipfile
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'src')]
 
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
-from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_PUBLIC_COMBINED_LIMIT, SCHEMAS, TARGETS,
+from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
                                  ExtraClient, collect, extra_daily_ceiling, open_checkpoint)
 from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
@@ -151,19 +151,11 @@ def verify(dest):
     return manifest
 
 
-def extra_daily_calls(out):
-    daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
-    if daily.remote is not None:
-        # Use the new combined budget only when extra checks its peers' reservations.
-        daily.remote.PUBLIC_COMBINED_LIMIT = EXTRA_PUBLIC_COMBINED_LIMIT
-    return daily
-
-
 def run_collection(out, seconds):
     credential = os.environ.get('LAW_OC', '')
     if not credential:
         raise ValueError('LAW_OC_NOT_AVAILABLE')
-    daily = extra_daily_calls(out)
+    daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
     try:
         client = ExtraClient(credential, seconds=seconds, daily=daily)
         attempts = {}

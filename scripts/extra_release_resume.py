@@ -142,9 +142,11 @@ def validate_target(cp, target, row, modern):
 def score(cp, target):
     if target == 'trty':
         row = cp.counts()
-        saved = sum(counts['SUCCESS'] for counts in row['language_status'].values())
+        language_counts = row['language_status'].values()
+        saved = sum(counts['SUCCESS'] for counts in language_counts)
+        privacy_decisions = sum(counts['EXCLUDED'] + counts['WITHHELD'] for counts in language_counts)
         processed = sum(sum(n for status, n in counts.items() if status != 'PENDING')
-                        for counts in row['language_status'].values())
+                        for counts in language_counts)
         pending = cp.catalog['pending']
         progress = sum(len(entry['ids']) + 1 for entry in pending['queries'].values()) if pending else 0
         retries_left = sum(legacy_multilateral_failure(result) for sid in cp.ids
@@ -152,8 +154,9 @@ def score(cp, target):
         generation = pending or cp.active or {}
         # Detail counts describe the active catalog. A pending refresh has a
         # different date and may still carry more old documents than its replacement.
+        # Within one generation, a privacy decision can remove previously saved originals.
         return (generation.get('day', ''), generation.get('restart', 0),
-                row['catalog_day'] or '', saved, processed, progress, -retries_left)
+                row['catalog_day'] or '', -retries_left, privacy_decisions, saved, processed, progress)
     return len(seeded_paths(cp)), len(cp.errors), cp.listed, len(cp.ids)
 
 
