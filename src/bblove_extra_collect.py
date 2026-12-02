@@ -13,7 +13,6 @@ from bblove_storage import strict_json
 
 PAGE_SIZE = 100
 EXTRA_DAILY_LIMITS = (2000, 2000, 2000, 3000, 3000, 3000, 3000)
-EXTRA_PUBLIC_COMBINED_LIMIT = 6900
 REQUEST_INTERVAL_SECONDS = 1
 # 3,000 calls × 1 s + 2,400 s for slow responses, retries and the last request's deadline reserve.
 COLLECTION_SECONDS = 5400
