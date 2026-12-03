@@ -40,6 +40,12 @@ CARRY_READ_FAILED = 'ADDENDA_CARRY_READ_FAILED'
 CARRY_ERRORS = {CARRY_READ_FAILED, 'ADDENDA_CARRY_WRITE_FAILED'}
 DAILY_LEDGER = 'daily-calls.json'
 KST = ZoneInfo('Asia/Seoul')
+COLLECTION_WEEKDAYS = {
+    'law': (0, 1, 2), 'admrul': (1, 2, 3), 'mofe': (2, 3, 4, 5, 6),
+    'prec': tuple(range(7)), 'extra': tuple(range(7)),
+}
+HISTORY_WEEKDAYS = (3, 4, 5, 6)
+RESERVATION_TAGGER = 'github-actions[bot] (reservation)'
 
 
 def now():
@@ -48,6 +54,11 @@ def now():
 
 def today():
     return datetime.now(KST).strftime('%Y%m%d')
+
+
+def scheduled_day_changed(day):
+    scheduled = os.environ.get('COLLECT_KST_DAY')
+    return bool(scheduled and scheduled != day.isoformat())
 
 
 def stamp():
@@ -105,6 +116,7 @@ class DailyCalls:
         self.limit = limit
         self.remote = remote
         self.stopped = False
+        self.last_request_start = float('-inf')
 
     @contextmanager
     def locked(self):
@@ -151,6 +163,8 @@ class DailyCalls:
         with self.locked() as fd:
             while True:
                 day = now().date()
+                if scheduled_day_changed(day):
+                    raise PilotBlocked('COLLECTION_BUDGET_EXHAUSTED')
                 used = self.used(day, fd)
                 limit = self.limit_on(day)
                 if self.remote and limit - used >= needed:
@@ -221,6 +235,10 @@ class GitHubDailyCalls:
             raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_FAILED') from None
 
     def lookup(self, day, *, tag=None, ceiling=None):
+        sha, calls, _, _ = self.lookup_state(day, tag=tag, ceiling=ceiling)
+        return sha, calls
+
+    def lookup_state(self, day, *, tag=None, ceiling=None):
         tag = tag or self.TAG
         ceiling = ceiling or self.ceiling
         refs = self.api('GET', f'matching-refs/tags/{tag}')
@@ -229,19 +247,23 @@ class GitHubDailyCalls:
                 raise ValueError('DAILY_CALL_REMOTE_REFS_INVALID')
             ref = next((r for r in refs if r['ref'] == f'refs/tags/{tag}'), None)
             if ref is None:
-                return None, 0
+                return None, 0, False, None
             sha = ref['object']['sha']
             obj = self.api('GET', f'tags/{sha}')
-            return sha, ledger_usage(strict_json(obj['message'].encode()), day, ceiling)
+            record = strict_json(obj['message'].encode())
+            calls = ledger_usage(record, day, ceiling)
+            reserved = (record['date'] == day.isoformat()
+                        and (obj.get('tagger') or {}).get('name') == RESERVATION_TAGGER)
+            return sha, calls, reserved, calendar_date.fromisoformat(record['date'])
         except (AttributeError, ValueError, TypeError, KeyError, OverflowError):
             raise DailyLedgerError('DAILY_CALL_REMOTE_LEDGER_INVALID') from None
 
-    def publish(self, day, calls, previous):
+    def publish(self, day, calls, previous, *, reserved=False):
         # The workflow concurrency group serializes writers across runner lifetimes.
         tag = self.api('POST', 'tags', {
             'tag': self.TAG, 'message': json.dumps({'date': day.isoformat(), 'calls': calls}),
             'object': self.commit, 'type': 'commit',
-            'tagger': {'name': 'github-actions[bot]',
+            'tagger': {'name': RESERVATION_TAGGER if reserved else 'github-actions[bot]',
                        'email': 'github-actions[bot]@users.noreply.github.com'},
         })
         if previous:
@@ -256,8 +278,7 @@ class GitHubDailyCalls:
             previous, persisted = self.lookup(day)
             available = limit
             if self.peers:
-                # Hold room on both the planned history day and its deployed schedule day.
-                history = 500 if day.weekday() in (2, 3) else 0
+                history = 500 if day.weekday() in HISTORY_WEEKDAYS else 0
                 peer_calls = sum(self.lookup(day, tag=t, ceiling=law_daily_ceiling)[1]
                                  for t in self.peers)
                 available = max(0, min(limit, self.PUBLIC_COMBINED_LIMIT - history - peer_calls))
@@ -268,7 +289,7 @@ class GitHubDailyCalls:
         if not self.claimed and limit - start >= needed:
             # Reserve the whole available balance before the first possible transport.
             # An interrupted run keeps this pessimistic balance on GitHub.
-            self.previous = self.publish(day, limit, self.previous)
+            self.previous = self.publish(day, limit, self.previous, reserved=True)
             self.claimed = True
         return start
 
@@ -320,6 +341,15 @@ def budget_reason(exc):
         return str(exc)
 
 
+def started_this_week(manifest, current):
+    try:
+        started = datetime.fromisoformat(manifest.get('started_at'))
+    except (TypeError, ValueError):
+        return False
+    return (started.tzinfo is not None and
+            started.astimezone(KST).date().isocalendar()[:2] == current.date().isocalendar()[:2])
+
+
 def resume_not_needed(manifest, current):
     if manifest.get('status') != 'COMPLETE':
         return False
@@ -357,6 +387,7 @@ class Client:
         self.transport = transport or measured_transport
         self.calls = 0
         self.daily = daily
+        self.scheduled = daily is not None and bool(os.environ.get('COLLECT_KST_DAY'))
         self.lock = threading.Lock()
         self.slots = threading.BoundedSemaphore(3)
         self.local = threading.local()
@@ -398,6 +429,8 @@ class Client:
                 now = time.monotonic()
                 delay = max(0, self.cooldown_until - now,
                             getattr(self.local, 'last', 0) + self.interval - now)
+                if self.scheduled:
+                    delay = max(delay, self.daily.last_request_start + 1 - now)
                 if now + delay + 32 >= self.deadline or self.calls >= 30000:
                     raise PilotBlocked('COLLECTION_BUDGET_EXHAUSTED')
                 if delay <= 0:
@@ -408,6 +441,9 @@ class Client:
                             raise PilotBlocked('COLLECTION_BUDGET_EXHAUSTED')
                     self.calls += 1
                     self.local.last = now
+                    if self.scheduled:
+                        # Successive precedent slices and subcollectors share this ledger.
+                        self.daily.last_request_start = now
                     return
             time.sleep(delay)
 
@@ -1216,7 +1252,8 @@ def collect(client, out, date, *, outcome=None):
     except Exception as exc:
         outcome['budget_only'] = budget_reason(exc) is not None
         save(out / 'attempt.json', {'status': 'FAILED', 'reason': 'CATALOG_FAILED',
-             'detail': safe_detail(exc, getattr(client, 'credential', '')), 'api_calls': client.calls})
+             'detail': safe_detail(exc, getattr(client, 'credential', '')), 'api_calls': client.calls,
+             'started_at': manifest['started_at']})
         return False
     save(manifest_path, manifest)
     for path in cleanup:
@@ -1284,6 +1321,8 @@ def main():
                     help='exit 0 when the run stopped only at a collection budget; next run resumes')
     ap.add_argument('--check-resume', action='store_true',
                     help='check the cached manifest without accessing the API or its credential')
+    ap.add_argument('--scheduled', action='store_true',
+                    help='allow a new weekly collection on Monday only')
     ap.add_argument('--backfill-carry', type=Path, metavar='OLD_COLLECTION',
                     help='carry missing addenda from an older collection without API requests')
     args = ap.parse_args()
@@ -1300,12 +1339,28 @@ def main():
     if args.check_resume:
         manifest_path = args.out / 'manifest.json'
         manifest = strict_json(manifest_path.read_bytes()) if manifest_path.exists() else {}
-        if resume_not_needed(manifest, now()):
+        current = now()
+        attempt_path = args.out / 'attempt.json'
+        attempt = strict_json(attempt_path.read_bytes()) if args.scheduled and attempt_path.exists() else {}
+        if resume_not_needed(manifest, current):
+            if args.scheduled:
+                # The workflow already checked for a published Release. Reuse this
+                # checkpoint to retry publication without starting another collection.
+                write_outputs(publish_only='true')
+                return 0
             write_outputs(skip='true')
             summary = os.environ.get('GITHUB_STEP_SUMMARY')
             if summary:
                 with open(summary, 'a', encoding='utf-8') as fh:
                     fh.write('이어받을 것 없음\n')
+        elif args.scheduled:
+            continuing = any(started_this_week(state, current) for state in (manifest, attempt))
+            if scheduled_day_changed(current.date()) or (current.weekday() != 0 and not continuing):
+                write_outputs(skip='true')
+                summary = os.environ.get('GITHUB_STEP_SUMMARY')
+                if summary:
+                    with open(summary, 'a', encoding='utf-8') as fh:
+                        fh.write('이번 KST 주에 이어받을 법령 수집 없음\n')
         return 0
     try:
         limit = daily_limit(os.environ.get('LAW_ALL_DAILY_CALLS'))

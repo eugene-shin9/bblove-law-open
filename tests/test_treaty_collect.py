@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import unittest
@@ -172,7 +172,52 @@ class TreatyTests(unittest.TestCase):
             text = path.read_text()
             for value in ('private payload value', 'private nested value', 'omitted value', 'unverified body'):
                 self.assertNotIn(value, text)
-        self.assertEqual(self.run_collect([], current=SATURDAY.replace(day=6)), ('DETAILS_ATTEMPTED', []))
+        after = SATURDAY + timedelta(days=1)
+        _, requests = self.run_collect([missing_identity], current=after)
+        self.assertEqual([request['chrClsCd'] for request in requests], [LANGUAGES['en']])
+        self.assertEqual(self.run_collect([], current=after), ('DETAILS_ATTEMPTED', []))
+
+    def test_english_failures_are_daily_then_weekly_and_survive_release_restore(self):
+        invalid_root = {'Unexpected': {'field': 'private response value'}}
+        monday = SATURDAY + timedelta(days=2)
+        self.run_collect([*query_responses(['1']), treaty('1', '한글'), invalid_root,
+                          listing('expc', []), listing('detc', [])], current=monday)
+        for offset in (0, 1, 2):
+            day = monday + timedelta(days=offset)
+            if offset:
+                _, requests = self.run_collect([invalid_root], current=day)
+                self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests], [('1', LANGUAGES['en'])])
+            self.assertEqual(self.run_collect([], current=day), ('DETAILS_ATTEMPTED', []))
+        partial = self.root / 'weekly'
+        manifest = package(self.out, partial, self.root / 'weekly-scan')
+        row = manifest['targets']['trty']
+        self.assertEqual(row['en_failures'], [{
+            'id': '1', 'reason': 'TREATY_ROOT_INVALID', 'consecutive': 3,
+            'last_attempt_kst': (monday + timedelta(days=2)).date().isoformat(),
+        }])
+        self.assertEqual(row['language_status']['en']['FAILED'], 1)
+        self.assertFalse(manifest['complete'])
+        self.assertFalse(row['complete'])
+        self.assertEqual(row['english_missing'], 1)
+        self.assertNotIn('private response value', (partial / 'manifest.json').read_text())
+        self.assertEqual({path.name for path in partial.iterdir()}, {'manifest.json', 'resume.zip', 'trty.zip'})
+        restored = self.root / 'restored-weekly'
+        self.assertEqual(restore(restored, partial, TAG, verify, summaries)['trty'], f'Release {TAG}')
+        before = monday + timedelta(days=8)
+        self.assertEqual(self.run_collect([], current=before, out=restored), ('DETAILS_ATTEMPTED', []))
+        changed = {ROOT: {'조약내용': {}}}
+        _, requests = self.run_collect([changed], current=before + timedelta(days=1), out=restored)
+        self.assertEqual(len(requests), 1)
+        failure = TreatyCheckpoint(restored).outcomes('1')['en']
+        self.assertEqual((failure['reason'], failure['consecutive']), ('TREATY_BODY_MISSING', 1))
+        self.assertEqual(self.run_collect([], current=before + timedelta(days=2), out=restored),
+                         ('DETAILS_ATTEMPTED', []))
+        _, requests = self.run_collect([treaty('1', 'English')], current=before + timedelta(days=8), out=restored)
+        self.assertEqual(len(requests), 1)
+        row = summaries(restored)['trty']
+        self.assertTrue(row['complete'])
+        self.assertEqual(row['english_missing'], 0)
+        self.assertEqual(row['en_failures'], [])
 
     def test_legacy_multilateral_failures_retry_once_after_restore(self):
         self.run_collect([*query_responses(['1']), treaty('1', '한글'),
