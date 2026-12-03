@@ -10,7 +10,7 @@ import sys
 import tempfile
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from bblove_committee_release import export, verify, KIND
+from bblove_committee_release import CommitteeCountError, export, verify, KIND
 from release_info import build, sha256
 
 
@@ -64,6 +64,8 @@ def main():
         if not re.fullmatch(r'[A-Z][A-Z0-9_]{0,79}', reason):
             reason = type(exc).__name__
         code = f'COMMITTEE_RELEASE_FAILED:{reason}'
+        if isinstance(exc, CommitteeCountError):
+            code += ' ' + json.dumps(exc.numbers, separators=(',', ':'))
         print(f'::error::{code}')
         if target := os.environ.get('GITHUB_STEP_SUMMARY'):
             with open(target, 'a', encoding='utf-8') as stream:

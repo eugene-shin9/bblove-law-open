@@ -69,6 +69,7 @@ jobs:
           fi
           echo "::notice title=LAW_OC::configured"
       - name: Restore resumable collection
+        id: summary_restore
         if: steps.schedule.outputs.run == 'true'
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
@@ -86,8 +87,17 @@ jobs:
           key: fulltext-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fulltext-v2-
-      - name: Recover attested fulltext manifest when cache is absent
+      - name: Match completed summary and fulltext checkpoints to the receipt
+        id: resume
         if: steps.schedule.outputs.run == 'true'
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+          FORCE: ${{ env.RECONCILE_ONLY }}
+          SUMMARY_RESTORED_KEY: ${{ steps.summary_restore.outputs.cache-matched-key }}
+          FULLTEXT_RESTORED_KEY: ${{ steps.ft_restore.outputs.cache-matched-key }}
+        run: python3 -I scripts/collection_schedule.py resume-prec prec
+      - name: Recover attested fulltext manifest when cache is absent
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.fulltext != 'true'
         id: ft_recover
         continue-on-error: true
         env:
@@ -121,6 +131,8 @@ jobs:
           WEEKLY_RECONCILE: ${{ github.event_name == 'schedule' }}
           PRECEDENT_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
+          RESUME_SUMMARY: ${{ steps.resume.outputs.summary }}
+          RESUME_FULLTEXT: ${{ steps.resume.outputs.fulltext }}
           FULLTEXT_READY: ${{ steps.ft_recover.outcome }}
           # Only this step goes through the exit node; empty means direct.
           HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
@@ -128,27 +140,29 @@ jobs:
           flags=()
           if [ "$RECONCILE_ONLY" = "true" ]; then flags+=(--reconcile-only); fi
           if [ "$WEEKLY_RECONCILE" = "true" ]; then flags+=(--weekly-reconcile); fi
+          if [ -n "$RESUME_SUMMARY" ]; then flags+=(--resume-summary "$RESUME_SUMMARY"); fi
+          if [ "$RESUME_FULLTEXT" = "true" ]; then flags+=(--resume-fulltext); fi
           python scripts/collect_precedents.py --out auto/precedent-collection --scope all --seconds 18000 --committee --fulltext "${flags[@]}"
       - name: Credential scan before caching or uploading anything
         id: scan_raw
-        if: steps.schedule.outputs.run == 'true' && always()
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && always()
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/precedent-collection
       - name: Save checkpoint (only after a clean scan)
         id: summary_save
-        if: steps.schedule.outputs.run == 'true' && always() && steps.scan_raw.outcome == 'success'
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && always() && steps.scan_raw.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: auto/precedent-collection
           key: precedent-summary-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Which finished catalogs could be published early (no network, no copy)
         id: finished
-        if: steps.schedule.outputs.run == 'true' && steps.collect.outcome == 'success' && steps.collect.outputs.complete != 'true' && steps.collect.outputs.outcome != 'RECONCILED' && steps.collect.outputs.reconcile_mode != 'true'
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && steps.collect.outcome == 'success' && steps.collect.outputs.complete != 'true' && steps.collect.outputs.outcome != 'RECONCILED' && steps.collect.outputs.reconcile_mode != 'true'
         run: python -I scripts/collect_precedents.py --out auto/precedent-collection --finished-targets
       - name: Decide what to publish and whether it is already published
         id: tag
-        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.finished.outputs.partial_targets != '')
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && (steps.collect.outputs.complete == 'true' || steps.finished.outputs.partial_targets != '')
         env:
           GH_TOKEN: ${{ github.token }}
           COMPLETE: ${{ steps.collect.outputs.complete }}
@@ -201,6 +215,7 @@ jobs:
         with:
           subject-path: release/*
       - name: Publish an immutable release (draft until every file is uploaded)
+        id: summary_publish
         if: steps.schedule.outputs.run == 'true' && steps.tag.outputs.tag != '' && steps.tag.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -257,6 +272,7 @@ jobs:
         with:
           subject-path: release-decc/*
       - name: Publish committee release
+        id: committee_upload
         if: steps.schedule.outputs.run == 'true' && always() && steps.committee_release_scan.outcome == 'success' && steps.committee_publish.outputs.needed == 'true' && steps.committee_attest.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -294,7 +310,7 @@ jobs:
         run: python -I scripts/publish_precedents.py --directory release-fulltext --tag "$FULLTEXT_TAG" --title "$FULLTEXT_TAG" --commit "$GITHUB_SHA"
       - name: Finalize fulltext publication state
         id: ft_finalize
-        if: steps.schedule.outputs.run == 'true' && always()
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.fulltext != 'true' && always()
         env:
           PUBLISH_OUTCOME: ${{ steps.ft_publish.outcome }}
           FULLTEXT_DELTA: ${{ steps.collect.outputs.fulltext_delta }}
@@ -311,11 +327,17 @@ jobs:
           key: fulltext-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Record manifest progress for the next wake
         id: schedule_receipt
-        if: steps.schedule.outputs.run == 'true' && steps.summary_save.outcome == 'success' && steps.committee_save.outcome == 'success' && steps.fulltext_save.outcome == 'success'
+        if: always() && !cancelled() && steps.schedule.outputs.run == 'true'
         env:
           COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+          FORCE: ${{ env.RECONCILE_ONLY }}
+          SUMMARY_RESTORED_KEY: ${{ steps.summary_restore.outputs.cache-matched-key }}
+          FULLTEXT_RESTORED_KEY: ${{ steps.ft_restore.outputs.cache-matched-key }}
+          SUMMARY_SAVED_KEY: ${{ steps.summary_save.outcome == 'success' && format('precedent-summary-v2-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+          FULLTEXT_SAVED_KEY: ${{ steps.fulltext_save.outcome == 'success' && format('fulltext-v2-{0}-{1}', github.run_id, github.run_attempt) || '' }}
           SUMMARY_OUTCOME: ${{ steps.collect.outputs.outcome }}
-          COMMITTEE_COMPLETE: ${{ steps.collect.outputs.committee_complete }}
+          SUMMARY_PUBLISHED: ${{ steps.tag.outcome == 'success' && (steps.tag.outputs.tag == '' || steps.tag.outputs.exists == 'true' || steps.summary_publish.outcome == 'success') }}
+          COMMITTEE_PUBLISHED: ${{ steps.committee_publish.outcome == 'success' && (steps.committee_publish.outputs.needed == 'false' || steps.committee_upload.outcome == 'success') }}
           FULLTEXT_OUTCOME: ${{ steps.collect.outputs.fulltext_outcome }}
           FULLTEXT_FINAL: ${{ steps.ft_finalize.outputs.state }}
         run: python3 -I scripts/collection_schedule.py record prec

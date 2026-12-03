@@ -86,6 +86,49 @@ class ScheduleTests(unittest.TestCase):
         self.assertIsNone(schedule.skip_reason('extra', tomorrow, receipt=state, ledger=ledger))
         self.assertEqual(ledger.call_count, 2)
 
+    def test_committee_publication_failure_keeps_progress_for_next_wake(self):
+        wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')
+        steps = {step['id']: step for step in wf['jobs']['collect']['steps'] if 'id' in step}
+        self.assertIn('always()', steps['schedule_receipt']['if'])
+        self.assertIn('always()', steps['receipt_scan']['if'])
+        self.assertNotIn('continue-on-error', steps['committee_package'])
+        self.assertIn('steps.committee_upload.outcome', steps['schedule_receipt']['env']['COMMITTEE_PUBLISHED'])
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / 'receipt'
+            output = Path(directory) / 'output'
+            summary_key, fulltext_key = 'precedent-summary-v2-123-1', 'fulltext-v2-123-1'
+            with patch.object(schedule, 'RECEIPT', receipt), patch.dict(os.environ, {
+                'SUMMARY_OUTCOME': 'PASS_DONE', 'SUMMARY_PUBLISHED': 'true', 'SUMMARY_SAVED_KEY': summary_key,
+                'FULLTEXT_OUTCOME': 'COMPLETE', 'FULLTEXT_FINAL': 'PUBLISHED', 'FULLTEXT_SAVED_KEY': fulltext_key,
+                'COMMITTEE_PUBLISHED': 'false', 'GITHUB_OUTPUT': str(output),
+            }, clear=True):
+                schedule.write_receipt('prec', MONDAY)
+                state = json.loads(receipt.read_text())
+                self.assertEqual(output.read_text(), 'saved=true\n')
+                self.assertEqual(state, {'progress_on': MONDAY.isoformat(), 'summary_outcome': 'PASS_DONE',
+                                         'summary_cache_key': summary_key, 'fulltext_cache_key': fulltext_key})
+                self.assertIsNone(schedule.skip_reason('prec', MONDAY, receipt=state,
+                                                       ledger=lambda *_: (False, False, MONDAY)))
+                self.assertIn('호출 상한', schedule.skip_reason('prec', MONDAY, receipt=state,
+                                                               ledger=lambda *_: (True, False, MONDAY)))
+                output.write_text('')
+                with patch.dict(os.environ, {'SUMMARY_RESTORED_KEY': summary_key, 'FULLTEXT_RESTORED_KEY': fulltext_key,
+                                            'COLLECT_KST_DAY': MONDAY.isoformat(), 'GITHUB_OUTPUT': str(output),
+                                            'COMMITTEE_PUBLISHED': 'true'}, clear=True), \
+                        patch.object(sys, 'argv', ['collection_schedule.py', 'resume-prec', 'prec']):
+                    self.assertEqual(schedule.main(), 0)
+                    self.assertEqual(output.read_text(), 'summary=PASS_DONE\nfulltext=true\n')
+                    self.assertEqual(schedule.precedent_progress(MONDAY + timedelta(days=1)), {})
+                    with patch.dict(os.environ, {'FORCE': 'true'}):
+                        self.assertEqual(schedule.precedent_progress(MONDAY), {})
+                    with patch.dict(os.environ, {'FULLTEXT_RESTORED_KEY': 'fulltext-v2-999-1'}):
+                        self.assertEqual(schedule.precedent_progress(MONDAY),
+                                         {'summary_outcome': 'PASS_DONE', 'summary_cache_key': summary_key})
+                    with patch.dict(os.environ, {'SUMMARY_RESTORED_KEY': ''}):
+                        self.assertEqual(schedule.precedent_progress(MONDAY), {})
+                    schedule.write_receipt('prec', MONDAY)
+                    self.assertEqual(json.loads(receipt.read_text())['complete_on'], MONDAY.isoformat())
+
     def test_interrupted_reservation_stays_blocked_until_next_day(self):
         api = FakeTagAPI()
         with tempfile.TemporaryDirectory() as directory, patch.dict(
