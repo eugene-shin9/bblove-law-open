@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from bblove_law_all import save, stamp, today, write_step_output
+from bblove_law_all import now, save, scheduled_day_changed, stamp, today, write_step_output
 from bblove_storage import strict_json
 
 SCHEMA = 1
@@ -69,6 +69,8 @@ class Client:
             if time.monotonic() + wait + 35 >= self.deadline:
                 raise Budget('COLLECTION_BUDGET_EXHAUSTED')
             time.sleep(wait)
+            if scheduled_day_changed(now().date()):
+                raise Budget('COLLECTION_BUDGET_EXHAUSTED')
             self.last = time.monotonic()
             self.calls += 1
             try:

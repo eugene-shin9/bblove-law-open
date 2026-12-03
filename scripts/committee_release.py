@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -28,7 +29,7 @@ def gh(args):
 
 def last_manifest(execute=gh):
     pages=json.loads(execute(['api','--paginate','--slurp','repos/{owner}/{repo}/releases?per_page=100']))
-    releases=[r for page in pages for r in page if not r['draft'] and not r['prerelease'] and __import__('re').fullmatch(r'decc-\d{8}',r['tag_name'])]
+    releases=[r for page in pages for r in page if not r['draft'] and not r['prerelease'] and re.fullmatch(r'decc-\d{8}',r['tag_name'])]
     if not releases:
         return None
     latest=max(releases,key=lambda r:r['published_at'])
@@ -58,8 +59,15 @@ def main():
             needed=needs_publication(a.dest,last_manifest())
             with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write(f'needed={str(needed).lower()}\n')
         else: prepare(a.source,a.dest)
-    except Exception:
-        print('::error::COMMITTEE_RELEASE_FAILED')
+    except Exception as exc:
+        reason = str(exc)
+        if not re.fullmatch(r'[A-Z][A-Z0-9_]{0,79}', reason):
+            reason = type(exc).__name__
+        code = f'COMMITTEE_RELEASE_FAILED:{reason}'
+        print(f'::error::{code}')
+        if target := os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(target, 'a', encoding='utf-8') as stream:
+                stream.write(code + '\n')
         return 1
     return 0
 

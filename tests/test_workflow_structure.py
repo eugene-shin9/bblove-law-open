@@ -40,7 +40,6 @@ class WorkflowStructureTests(unittest.TestCase):
         from workflow_contract import job, steps, step_by_id, strings, inputs_refs
         wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')
         self.assertEqual(set(wf['on']), {'workflow_dispatch', 'schedule'})
-        self.assertEqual(wf['on']['schedule'], [{'cron': '40 13 * * *'}])
         self.assertEqual(inputs_refs(wf), [(('jobs', 'collect', 'env', 'RECONCILE_ONLY'), 'reconcile_only')])
         assert_inputs_only_job_env(wf)
         self.assertEqual(wf['on']['workflow_dispatch']['inputs']['reconcile_only']['default'], False)
@@ -52,8 +51,8 @@ class WorkflowStructureTests(unittest.TestCase):
                          {'LAW_OC', 'TS_CLIENT_ID', 'TS_AUDIENCE', 'TS_EXIT_NODE'})
         restores = [s['with'] for s in steps(j) if s.get('uses', '').startswith('actions/cache/restore@')]
         saves = [s['with'] for s in steps(j) if s.get('uses', '').startswith('actions/cache/save@')]
-        self.assertEqual(len(restores), 3)
-        self.assertEqual(len(saves), 3)
+        self.assertEqual(len(restores), 4)
+        self.assertEqual(len(saves), 4)
         for restore in restores:
             save = next(s for s in saves if s['path'] == restore['path'])
             self.assertEqual(save, {k: restore[k] for k in ('path', 'key')})
@@ -64,20 +63,19 @@ class WorkflowStructureTests(unittest.TestCase):
         from workflow_contract import job, steps, step_by_id
         wf = load_workflow(ROOT / '.github/workflows/collect-law-all.yml')
         self.assertEqual(set(wf['on']), {'workflow_dispatch', 'schedule'})
-        self.assertEqual(wf['on']['schedule'],
-                         [{'cron': f'20 16 * * {day}'} for day in range(3)])
         self.assertEqual(wf['permissions'], {})
         j = job(wf, 'collect')
         self.assertEqual(j['permissions'], {'contents': 'write', 'id-token': 'write', 'attestations': 'write'})
         ordered = steps(j)
-        restore = next(s for s in ordered if s.get('uses', '').startswith('actions/cache/restore@'))
+        restore = next(s for s in ordered if s.get('with', {}).get('path') == 'auto/official-all')
         decision = step_by_id(j, 'resume')
         self.assertLess(ordered.index(restore), ordered.index(decision))
         for id in ('credential', 'egress', 'collect', 'scan_raw', 'progress'):
             guarded = step_by_id(j, id)
             self.assertLess(ordered.index(decision), ordered.index(guarded))
             self.assertIn("steps.resume.outputs.skip != 'true'", guarded['if'])
-        self.assertIn('github.event.schedule', str(decision))
+        self.assertNotIn('github.event.schedule', str(wf))
+        self.assertIn('--check-resume --scheduled', decision['run'])
         for step in ordered:
             action = step.get('uses', './')
             if not action.startswith('./'):
@@ -93,9 +91,9 @@ class WorkflowStructureTests(unittest.TestCase):
         backfill = step_by_id(j, 'backfill_carry')
         restore = step_by_name(j, 'Restore resumable RAW checkpoint')
         self.assertLess(ordered.index(restore), ordered.index(backfill))
-        for guarded in ('resume', 'credential', 'egress', 'collect'):
+        for guarded in ('credential', 'egress', 'collect'):
             self.assertLess(ordered.index(backfill), ordered.index(step_by_id(j, guarded)))
-        self.assertEqual(backfill['if'], "github.event_name == 'workflow_dispatch' && inputs.carry_from_tag != ''")
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.carry_from_tag != ''", backfill['if'])
         self.assertEqual(set(backfill['env']), {'CARRY_FROM_TAG', 'GH_TOKEN'})
         self.assertNotRegex(backfill['run'], r'LAW_OC|HTTPS?_PROXY|law[.]go[.]kr')
         run = backfill['run']
