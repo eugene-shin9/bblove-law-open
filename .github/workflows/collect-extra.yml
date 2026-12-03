@@ -2,7 +2,9 @@ name: Collect tax treaties, MOLEG interpretations and Constitutional Court decis
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 4 * * *' # 13:15 KST
+    - cron: '15 4 * * *'
+    - cron: '15 12 * * *'
+    - cron: '15 20 * * *'
 permissions: {}
 concurrency:
   group: law-go-kr-drf
@@ -21,15 +23,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      - name: Restore scheduling receipt
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
-          python-version: '3.12'
-      - name: Offline tests and public-content guard
-        run: |
-          python -m pip install --disable-pip-version-check -q PyYAML==6.0.3
-          python -I -m unittest discover -s tests
-          python -I scripts/repo_guard.py
+          path: auto/schedule-state.json
+          key: schedule-v1-extra-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: schedule-v1-extra-
+      - name: Decide whether this KST wake has work
+        id: schedule
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/collection_schedule.py check extra
       - name: Restore checkpoint
+        if: steps.schedule.outputs.run == 'true'
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: auto/extra-collection
@@ -37,10 +44,26 @@ jobs:
           restore-keys: |
             extra-v1-
       - name: Compare cached and published checkpoints
+        if: steps.schedule.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I scripts/collect_extra.py resume
+      - name: Check remaining extra work in the restored manifest
+        id: extra_work
+        if: steps.schedule.outputs.run == 'true'
+        run: python3 -I scripts/collect_extra.py check-work
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
+        with:
+          python-version: '3.12'
+      - name: Offline tests and public-content guard
+        if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
+        run: |
+          python -m pip install --disable-pip-version-check -q PyYAML==6.0.3
+          python -I -m unittest discover -s tests
+          python -I scripts/repo_guard.py
       - name: Check that the credential is configured
+        if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: |
@@ -49,47 +72,52 @@ jobs:
             exit 1
           fi
       - name: Choose and check DRF egress
+        if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
         id: egress
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
         uses: ./.github/actions/law-egress
         with:
           client-id: ${{ secrets.TS_CLIENT_ID }}
           audience: ${{ secrets.TS_AUDIENCE }}
           exit-node: ${{ secrets.TS_EXIT_NODE }}
       - name: Collect extra targets
+        if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
         id: collect
         # 3,000 × 1 s + 2,400 s (client budget) + 5 min to settle and report the ledger.
         timeout-minutes: 95
         env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
           LAW_OC: ${{ secrets.LAW_OC }}
           HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
           EXTRA_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
         run: python -I scripts/collect_extra.py collect
       - name: Scan the checkpoint inputs
         id: scan
-        if: "!cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure')"
+        if: steps.schedule.outputs.run == 'true' && (!cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure' || steps.extra_work.outputs.skip == 'true'))
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/extra-collection
       - name: Report progress
-        if: "!cancelled() && steps.scan.outcome == 'success'"
+        if: steps.schedule.outputs.run == 'true' && !cancelled() && steps.scan.outcome == 'success'
         run: python -I scripts/collect_extra.py report
       - name: Build and verify Release
         id: package
-        if: steps.scan.outcome == 'success' && steps.collect.outcome == 'success'
+        if: steps.schedule.outputs.run == 'true' && (steps.scan.outcome == 'success' && (steps.collect.outcome == 'success' || steps.extra_work.outputs.skip == 'true'))
         run: python -I scripts/collect_extra.py package
       - name: Scan the Release payload
-        if: steps.package.outputs.ready == 'true'
+        if: steps.schedule.outputs.run == 'true' && steps.package.outputs.ready == 'true'
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py release-extra auto/extra-release-scan
       - name: Attest the Release payload
-        if: steps.package.outputs.ready == 'true'
+        if: steps.schedule.outputs.run == 'true' && steps.package.outputs.ready == 'true'
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f
         with:
           subject-path: release-extra/*
       - name: Publish the Release
         id: publish
-        if: steps.package.outputs.ready == 'true'
+        if: steps.schedule.outputs.run == 'true' && steps.package.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           COMPLETE: ${{ steps.package.outputs.complete }}
@@ -105,18 +133,18 @@ jobs:
           echo "게시 · $tag" >> "$GITHUB_STEP_SUMMARY"
       - name: Credential scan before cache save
         id: cache_scan
-        if: "!cancelled() && steps.scan.outcome == 'success'"
+        if: steps.schedule.outputs.run == 'true' && !cancelled() && steps.scan.outcome == 'success'
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/extra-collection
       - name: Save checkpoint
-        if: "!cancelled() && steps.cache_scan.outcome == 'success'"
+        if: steps.schedule.outputs.run == 'true' && !cancelled() && steps.cache_scan.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: auto/extra-collection
           key: extra-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Keep the newest eight extra partial releases
-        if: steps.publish.outcome == 'success'
+        if: steps.schedule.outputs.run == 'true' && steps.publish.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -124,3 +152,21 @@ jobs:
           gh release list --limit 100 --json tagName,createdAt,isDraft \
             --jq '[.[] | select(.tagName | test("^extra-[0-9]{8}-r[0-9]+-a[0-9]+-partial$")) | select(.isDraft | not)] | sort_by(.createdAt) | reverse | .[8:] | .[].tagName' |
           while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
+      - name: Record manifest progress for the next wake
+        id: schedule_receipt
+        if: steps.schedule.outputs.run == 'true' && steps.package.outcome == 'success'
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+        run: python3 -I scripts/collection_schedule.py record extra
+      - name: Scan scheduling receipt before caching
+        id: receipt_scan
+        if: always() && steps.schedule_receipt.outputs.saved == 'true'
+        env:
+          LAW_OC: ${{ secrets.LAW_OC }}
+        run: python3 -I scripts/secret_scan.py auto/schedule-state.json
+      - name: Save scheduling receipt
+        if: always() && steps.receipt_scan.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: auto/schedule-state.json
+          key: schedule-v1-extra-${{ github.run_id }}-${{ github.run_attempt }}

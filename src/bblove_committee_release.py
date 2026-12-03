@@ -109,14 +109,20 @@ def validate_record(row):
     return row
 
 
+def committee_ready(manifest):
+    catalogs = manifest.get('catalogs', {})
+    incremental = manifest.get('incremental')
+    return (set(catalogs) == {'decc'} and catalogs['decc']['complete']
+            and (not incremental or incremental.get('complete') and
+                 incremental.get('recovery', {}).get('complete', True))
+            and not any(entry['status'] == 'PENDING' for entry in manifest['documents']))
+
+
 def export(source, dest):
     source, dest = Path(source), Path(dest)
     m = strict_json((source / 'manifest.json').read_bytes())
     verify_cache(source, m)
-    if (set(m['catalogs']) != {'decc'} or not m['catalogs']['decc']['complete']
-            or m.get('incremental', {}).get('complete') is False
-            or m.get('incremental', {}).get('recovery', {}).get('complete') is False
-            or any(e['status'] == 'PENDING' for e in m['documents'])):
+    if not committee_ready(m):
         raise ValueError('COMMITTEE_INCOMPLETE')
     accepted, reasons, excluded = [], Counter(), 0
     for entry in sorted(m['documents'], key=lambda e: e['id']):

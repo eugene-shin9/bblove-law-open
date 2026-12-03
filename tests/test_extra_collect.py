@@ -204,10 +204,14 @@ class Extra(unittest.TestCase):
         # MOLEG publishes no numerical daily limit. This is our own safety ceiling.
         for d in range(7):
             day = monday + timedelta(days=d)
-            others = (law.law_daily_ceiling(day) if d < 3 else 0)
-            others += precedent_daily_ceiling(day) + admrul_daily_ceiling(day)
+            others = (law.law_daily_ceiling(day) if d in law.COLLECTION_WEEKDAYS['law'] else 0)
+            others += precedent_daily_ceiling(day)
+            if d in law.COLLECTION_WEEKDAYS['admrul']:
+                others += admrul_daily_ceiling(day)
             self.assertEqual(extra_daily_ceiling(day), 2000 if d < 3 else 3000)
-            self.assertLessEqual(others + (500 if d in (2, 3) else 0) + extra_daily_ceiling(day), 6900)
+            total = others + (500 if d in law.HISTORY_WEEKDAYS else 0) + extra_daily_ceiling(day)
+            self.assertEqual(total, (5800, 5900, 6100, 6800, 6500, 6500, 6500)[d])
+            self.assertLessEqual(total, 6900)
 
     def test_public_ledger_reserves_upper_bound_across_delayed_and_manual_runs(self):
         thursday = datetime(2026, 12, 3, 13, tzinfo=law.KST)
@@ -223,7 +227,7 @@ class Extra(unittest.TestCase):
             with self.assertRaisesRegex(PilotBlocked, 'DAILY_CALL_CAP'):
                 daily.reserve(consume=True)
             self.assertEqual(daily.report(), 1)
-            publish.assert_called_once_with(thursday.date(), 1, None)
+            publish.assert_called_once_with(thursday.date(), 1, None, reserved=True)
 
     def test_public_ledger_grants_full_budget_in_kst_schedule_order(self):
         ledger = law.GitHubDailyCalls
@@ -234,7 +238,7 @@ class Extra(unittest.TestCase):
             tag = tag or remote.TAG
             return (tag, published[day, tag]) if (day, tag) in published else (None, 0)
 
-        def publish(remote, day, calls, previous):
+        def publish(remote, day, calls, previous, *, reserved=False):
             published[day, remote.TAG] = calls
             return remote.TAG
 
@@ -244,10 +248,10 @@ class Extra(unittest.TestCase):
                 day = monday + timedelta(days=weekday)
                 with self.subTest(day=day):
                     schedule = []
-                    if weekday < 3:
+                    if weekday in law.COLLECTION_WEEKDAYS['law']:
                         schedule.append((time(1, 20), '', law.law_daily_ceiling, 3500))
-                    if weekday == 1:
-                        schedule.append((time(2, 40), '-admrul', admrul_daily_ceiling, 300))
+                    if weekday in law.COLLECTION_WEEKDAYS['admrul']:
+                        schedule.append((time(2, 47), '-admrul', admrul_daily_ceiling, 300))
                     schedule.extend((
                         (time(13, 15), '-extra', extra_daily_ceiling, 2000 if weekday < 3 else 3000),
                         (time(22, 40), '-prec', precedent_daily_ceiling, precedent_limit),
@@ -262,7 +266,7 @@ class Extra(unittest.TestCase):
                         self.assertEqual(daily.effective_limit(day), expected, tag)
                         remote.record(day, expected)
                         remote.settle()
-                    history = 500 if weekday in (2, 3) else 0
+                    history = 500 if weekday in law.HISTORY_WEEKDAYS else 0
                     self.assertLessEqual(sum(published[day, ledger.TAG + suffix]
                                              for _, suffix, _, _ in schedule) + history, 6900)
 
