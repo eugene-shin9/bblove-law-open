@@ -9,7 +9,7 @@ import tempfile
 import time
 import unicodedata
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 sys.path[:0]=[str(Path(__file__).parents[1]/'src'),str(Path(__file__).parents[1]/'scripts')]
 from test_committee_collect import Client, ROW, DETAIL
 from bblove_precedent_collect import collect, validated
@@ -25,17 +25,21 @@ ACCT=('110','123','456789')
 
 
 class Hundred(Client):
-    """100 synthetic decc records; 재결요지 of record i is texts.get(i), otherwise a neutral summary."""
-    def __init__(self, texts): super().__init__(); self.texts=texts
+    """Synthetic decc records; 재결요지 of record i is texts.get(i), otherwise a neutral summary."""
+    def __init__(self, texts, ids=range(100)):
+        super().__init__()
+        self.texts = texts
+        self.ids = list(ids)
     def get(self, endpoint, params, **kwargs):
         self.calls+=1
         if endpoint=='lawSearch.do':
             rows=[]
-            for i in range(100):
+            start = 100 * (params['page'] - 1)
+            for i in self.ids[start:start+100]:
                 sid=str(900001+i)
                 rows.append(dict(ROW, **{'행정심판재결례일련번호':sid,'사건번호':f'2099행심{i+1}',
                     '행정심판례상세링크':f'https://www.law.go.kr/DRF/lawService.do?target=decc&ID={sid}'}))
-            return {'Decc':{'totalCnt':'100','decc':rows}},None
+            return {'Decc':{'totalCnt':str(len(self.ids)),'decc':rows}},None
         i=int(params['ID'])-900001
         d=dict(DETAIL, **{'행정심판례일련번호':params['ID'],'사건번호':f'2099행심{i+1}',
             '재결요지':self.texts.get(i,'합성 요지')})
@@ -86,9 +90,8 @@ class CommitteeReleaseTests(unittest.TestCase):
                         raw=json.dumps(doc).encode()
                     return doc,raw
             collect(Bad(),Path(t)/'s','20261103',targets=('decc',))
-            # Deliberate failure: capture the ::error:: line so it never becomes a red annotation in Actions.
-            with contextlib.redirect_stdout(io.StringIO()) as log, self.assertRaisesRegex(ValueError,'EXCLUSION_RATE'): export(Path(t)/'s',Path(t)/'out')
-            self.assertIn('::error::COMMITTEE_EXCLUSION_RATE_EXCEEDED',log.getvalue())
+            with self.assertRaisesRegex(ValueError, '^COMMITTEE_EXCLUSION_RATE$'):
+                export(Path(t)/'s',Path(t)/'out')
             self.assertFalse((Path(t)/'out').exists())
 
     def test_gate_normalizes_width_dashes_and_invisible_characters(self):
@@ -106,9 +109,88 @@ class CommitteeReleaseTests(unittest.TestCase):
                 if bad==5:
                     m=export(root/'s',root/'out')
                     self.assertEqual((m['accepted'],m['excluded']),(95,5))
+                    self.assertEqual(m['source_reconcile'],dict(disappeared=0, excluded=5, duplicates=0))
                     self.assertEqual(len(verify(root/'out')),95)
                 else:
                     with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError,'EXCLUSION_RATE'): export(root/'s',root/'out')
+
+    def test_mismatched_overlap_finishes_listing_and_keeps_disappeared_record(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            source, dest = root / 'source', root / 'release'
+            self.assertTrue(collect(Hundred({}, range(300)), source, '20261103',
+                                    targets=('decc',), incremental=True))
+            client = Hundred({}, range(299))
+            self.assertTrue(collect(client, source, '20261104', targets=('decc',), incremental=True))
+            self.assertEqual(client.calls, 3)
+            projected = export(source, dest)
+            self.assertEqual((projected['total'], projected['source_total']), (300, 299))
+            self.assertEqual(projected['source_reconcile'], dict(disappeared=1, excluded=0, duplicates=0))
+            self.assertIn('900300', {r['id'] for r in verify(dest)})
+
+            # Simulate a checkpoint finished by the old overlap stop, without the last page.
+            path = source / 'manifest.json'
+            manifest = json.loads(path.read_bytes())
+            last_page = manifest['pages'].pop()
+            self.assertEqual(last_page['page'], 3)
+            (source / last_page['path']).unlink()
+            manifest['catalogs']['decc']['increments'][-1].update(next_page=3, full_scan=False)
+            path.write_text(json.dumps(manifest))
+            rejected = root / 'rejected'
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(root/'summary')}), \
+                    patch.object(sys, 'argv', ['committee_release.py', '--source', str(source), '--dest', str(rejected)]), \
+                    contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(cli.main(), 1)
+            code = 'COMMITTEE_RELEASE_FAILED:COMMITTEE_SOURCE_TOTAL'
+            failure, numbers = log.getvalue().strip().split(' ', 1)
+            self.assertEqual(failure, f'::error::{code}')
+            self.assertEqual(json.loads(numbers), dict(total=300, accepted=300, excluded=0, source_total=299,
+                                                       exclusion_percent=0, increments=1, increment_totals=[299]))
+            self.assertEqual((root/'summary').read_text().strip(), f'{code} {numbers}')
+            self.assertFalse(rejected.exists())
+
+    def test_verify_reports_four_count_codes_without_echoing_values(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            source, dest = root/'source', root/'release'
+            self.assertTrue(collect(Hundred({}), source, '20261103', targets=('decc',)))
+            original = export(source, dest)
+            original.pop('source_reconcile')  # v1 releases already published without this key remain readable.
+            path = dest/'committee-manifest.json'
+            path.write_text(json.dumps(original))
+            self.assertEqual(len(verify(dest)), 100)
+            for change, expected in [({'total': '합성 결정문 본문 2099행심123'}, 'COMMITTEE_COUNTS_TYPE'),
+                                     ({'source_total': -1}, 'COMMITTEE_COUNTS_TYPE'),
+                                     ({'accepted': 99}, 'COMMITTEE_COUNTS_SUM'),
+                                     ({'accepted': 94, 'excluded': 6}, 'COMMITTEE_EXCLUSION_RATE'),
+                                     ({'source_total': 101}, 'COMMITTEE_SOURCE_TOTAL')]:
+                with self.subTest(change=change):
+                    path.write_text(json.dumps(dict(original, **change)))
+                    with self.assertRaisesRegex(committee.CommitteeCountError, '^' + expected + '$') as failure:
+                        verify(dest)
+                    numbers = failure.exception.numbers
+                    self.assertTrue(all(type(n) in (int, float) for k,n in numbers.items() if k != 'increment_totals'))
+                    self.assertEqual(numbers['increment_totals'], [])
+
+    def test_resumed_wrapper_only_collects_committee(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            client = Client()
+            args = ['collect_precedents.py', '--out', str(root/'summary'), '--committee',
+                    '--committee-out', str(root/'committee'), '--fulltext', '--weekly-reconcile',
+                    '--resume-summary', 'PASS_DONE', '--resume-fulltext']
+            with patch.dict(os.environ, {'LAW_OC': 'fixture', 'GITHUB_OUTPUT': str(root/'outputs')}, clear=True), \
+                    patch.object(sys, 'argv', args), patch.object(wrapper, 'Client', return_value=client), \
+                    patch.object(wrapper, 'collector_daily_calls', return_value=Mock(stopped=False)), \
+                    patch.object(wrapper, 'finish_daily_calls') as settle, patch.object(wrapper, 'today', return_value='20261103'), \
+                    patch.object(wrapper, 'run_fulltext') as fulltext, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(wrapper.main(), 0)
+            fulltext.assert_not_called()
+            settle.assert_called_once()
+            self.assertTrue(client.requests)
+            self.assertEqual({target for _, target in client.requests}, {'decc'})
+            self.assertFalse((root/'summary').exists())
+            self.assertIn('committee_complete=true', (root/'outputs').read_text())
 
     def test_gate_dash_copy_prefixed_and_split_accounts(self):
         a=ACCT; dashed='-'.join(a)
@@ -201,9 +283,9 @@ class CommitteeReleaseTests(unittest.TestCase):
         prepare = ('COMMITTEE_INCOMPLETE', 'COMMITTEE_TARGET', 'CACHE_SHA_MISMATCH',
                    'COMMITTEE_RECORD_SHAPE', 'COMMITTEE_RECORD_TYPE', 'COMMITTEE_IDENTITY',
                    'COMMITTEE_DATE', 'COMMITTEE_URL', 'COMMITTEE_PRIVACY_GATE',
-                   'COMMITTEE_EXCLUSION_RATE_EXCEEDED')
-        verify = ('COMMITTEE_INVENTORY', 'COMMITTEE_KIND', 'COMMITTEE_COUNTS',
-                  'COMMITTEE_REASONS', 'COMMITTEE_DUPLICATE_OR_ENCODING', 'COMMITTEE_HASH')
+                   )
+        verify = ('COMMITTEE_INVENTORY', 'COMMITTEE_KIND', 'COMMITTEE_REASONS',
+                  'COMMITTEE_DUPLICATE_OR_ENCODING', 'COMMITTEE_HASH')
         cases = [('--source', 'prepare', ValueError(code), code) for code in prepare]
         cases.extend(('--verify', 'verify', ValueError(code), code) for code in verify)
         cases.extend((

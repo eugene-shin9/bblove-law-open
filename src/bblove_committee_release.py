@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 import unicodedata
-from bblove_precedent_collect import validated, verify_cache, committee_url
+from bblove_precedent_collect import validated, verify_cache, committee_url, identifier
 from bblove_storage import digest, strict_json
 from bblove_v107_pilot import check_date
 
@@ -118,6 +118,55 @@ def committee_ready(manifest):
             and not any(entry['status'] == 'PENDING' for entry in manifest['documents']))
 
 
+COUNT_FIELDS = ('total', 'accepted', 'excluded', 'source_total')
+RECONCILE_FIELDS = ('disappeared', 'excluded', 'duplicates')
+
+
+class CommitteeCountError(ValueError):
+    def __init__(self, code, counts, increment_totals=None):
+        super().__init__(code)
+        # Never interpolate untrusted field values, including malformed numeric strings.
+        def safe(value):
+            return value if type(value) is int else -1
+
+        self.numbers = {key: safe(counts.get(key)) for key in COUNT_FIELDS}
+        total, excluded = self.numbers['total'], self.numbers['excluded']
+        self.numbers['exclusion_percent'] = (
+            round(excluded * 100 / total, 6) if total > 0 and 0 <= excluded <= total
+            else 0 if total == excluded == 0 else -1)
+        self.numbers['increments'] = len(increment_totals) if increment_totals is not None else -1
+        self.numbers['increment_totals'] = [safe(n) for n in increment_totals or ()]
+
+
+def check_counts(manifest, increment_totals=None):
+    def fail(reason):
+        raise CommitteeCountError(reason, manifest, increment_totals)
+
+    if any(type(manifest.get(k)) is not int or manifest[k] < 0 for k in COUNT_FIELDS):
+        fail('COMMITTEE_COUNTS_TYPE')
+    reconcile = manifest.get('source_reconcile', dict(disappeared=0, excluded=manifest['excluded'], duplicates=0))
+    if (not isinstance(reconcile, dict) or set(reconcile) != set(RECONCILE_FIELDS)
+            or any(type(n) is not int or n < 0 for n in reconcile.values())):
+        fail('COMMITTEE_COUNTS_TYPE')
+    total, accepted, excluded, source_total = (manifest[k] for k in COUNT_FIELDS)
+    if accepted + excluded != total or reconcile['excluded'] != excluded:
+        fail('COMMITTEE_COUNTS_SUM')
+    if excluded * 100 > total * EXCLUSION_HALT_PERCENT:
+        fail('COMMITTEE_EXCLUSION_RATE')
+    if source_total + reconcile['disappeared'] != total or reconcile['duplicates'] != 0:
+        fail('COMMITTEE_SOURCE_TOTAL')
+
+
+def disappeared_from_source(source, manifest, round_number, source_total):
+    """Count absences only when verified pages cover the entire latest listing."""
+    current = {identifier(row, 'decc') for page in manifest['pages']
+               if page['target'] == 'decc' and page.get('round', 0) == round_number
+               for row in strict_json((source / page['path']).read_bytes())['rows']}
+    if len(current) != source_total:
+        return 0  # An overlap stop proves nothing about IDs farther down the list.
+    return len({entry['id'] for entry in manifest['documents']} - current)
+
+
 def export(source, dest):
     source, dest = Path(source), Path(dest)
     m = strict_json((source / 'manifest.json').read_bytes())
@@ -143,13 +192,19 @@ def export(source, dest):
         validate_record(row)
         accepted.append(row)
     total = len(m['documents'])
-    if excluded * 100 > total * EXCLUSION_HALT_PERCENT:
-        print('::error::COMMITTEE_EXCLUSION_RATE_EXCEEDED')
-        raise ValueError('COMMITTEE_EXCLUSION_RATE_EXCEEDED')
+    catalog = m['catalogs']['decc']
+    increment_totals = [snapshot['total'] for snapshot in catalog.get('increments', [])]
+    source_total = increment_totals[-1] if increment_totals else catalog['total']
+    disappeared = (disappeared_from_source(source, m, len(increment_totals), source_total)
+                   if source_total < total else 0)
+    # Duplicates within a round are rejected by verify_cache. Repeated IDs across rounds
+    # already share one cached document. Excluded records still count toward total.
     manifest = dict(kind=KIND, format_version=1, total=total, accepted=len(accepted), excluded=excluded,
                     exclusion_reasons=dict(sorted(reasons.items())),
-                    source_total=m['catalogs']['decc'].get('increments', [{}])[-1].get('total',m['catalogs']['decc']['total']),
+                    source_total=source_total,
+                    source_reconcile=dict(disappeared=disappeared, excluded=excluded, duplicates=0),
                     records={r['id']:digest(record_bytes(r)) for r in accepted})
+    check_counts(manifest, increment_totals)
     dest.mkdir(parents=True, exist_ok=False)
     (dest/'records.jsonl').write_bytes(b''.join(record_bytes(r)+b'\n' for r in accepted))
     (dest/'committee-manifest.json').write_bytes(record_bytes(manifest)+b'\n')
@@ -165,11 +220,7 @@ def verify(source):
     m = strict_json((source/'committee-manifest.json').read_bytes())
     if m.get('kind') != KIND or m.get('format_version') != 1:
         raise ValueError('COMMITTEE_KIND')
-    for key in ('total','accepted','excluded','source_total'):
-        if type(m.get(key)) is not int or m[key] < 0:
-            raise ValueError('COMMITTEE_COUNTS')
-    if m['accepted']+m['excluded'] != m['total'] or m['excluded']*100 > m['total']*EXCLUSION_HALT_PERCENT or m['source_total'] != m['total']:
-        raise ValueError('COMMITTEE_COUNTS')
+    check_counts(m)
     reasons=m.get('exclusion_reasons')
     if not isinstance(reasons,dict) or set(reasons)-set(PATTERNS)-{'SOURCE_NOT_SUCCESS'} or any(type(n) is not int or n < 1 for n in reasons.values()):
         raise ValueError('COMMITTEE_REASONS')

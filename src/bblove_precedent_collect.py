@@ -977,6 +977,7 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                     manifest['documents'].append(entry)
                 known |= fresh
                 round_seen |= fresh
+                overlap_done = False
                 if active_inc:
                     # Upgrade resumed legacy rounds only after their existing pages have verified.
                     if state.get('overlap_rule') != 2:
@@ -985,9 +986,14 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                         state.setdefault('overlap_page', page)
                     else:
                         state.pop('overlap_page', None)
-                done = (len(round_seen) == total or (not state.get('full_scan') and 'overlap_page' in state
-                        and page - state['overlap_page'] + 1 >= state.get('overlap_limit', 2))) if active_inc else len(known) == total
-                state.update(total=total, next_page=page + 1, complete=done)
+                    overlap_done = (not state.get('full_scan') and 'overlap_page' in state
+                                    and page - state['overlap_page'] + 1 >= state.get('overlap_limit', 2))
+                    if overlap_done and targets == ('decc',) and len(known) != total:
+                        # Finish this listing to establish which old IDs are absent.
+                        state['full_scan'] = True
+                        overlap_done = False
+                seen_count = len(round_seen) if active_inc else len(known)
+                state.update(total=total, next_page=page + 1, complete=seen_count == total or overlap_done)
                 checkpoint_now(force=state['complete'])
         if active_inc or 'last_catalog_date' not in manifest:
             manifest['last_catalog_date'] = date

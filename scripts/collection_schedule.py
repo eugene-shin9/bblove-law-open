@@ -25,6 +25,8 @@ SETTINGS = {'law': 'LAW_ALL_DAILY_CALLS', 'admrul': 'ADMRUL_DAILY_CALLS',
             'prec': 'PRECEDENT_DAILY_CALLS', 'extra': 'EXTRA_DAILY_CALLS'}
 RECEIPT = Path('auto/schedule-state.json')
 DONE = ('COMPLETE', 'PASS_DONE')
+PREC_CACHE_KEYS = {'summary': r'precedent-summary-v2-[0-9]+-[0-9]+',
+                   'fulltext': r'fulltext-v2-[0-9]+-[0-9]+'}
 
 
 def same_week(day, other):
@@ -95,6 +97,41 @@ def weekly_checkpoint_complete(collector, day):
             same_week(day, date.fromisoformat(manifest['date'])))
 
 
+def precedent_progress(day):
+    receipt = strict_json(RECEIPT.read_bytes()) if RECEIPT.is_file() else {}
+    if receipt.get('progress_on') != day.isoformat() or os.environ.get('FORCE') == 'true':
+        return {}
+    progress = {}
+    for component, pattern in PREC_CACHE_KEYS.items():
+        key = os.environ.get(f'{component.upper()}_RESTORED_KEY', '')
+        if re.fullmatch(pattern, key) and key == receipt.get(f'{component}_cache_key'):
+            progress[f'{component}_cache_key'] = key
+    if progress.get('summary_cache_key') and receipt.get('summary_outcome') in DONE:
+        progress['summary_outcome'] = receipt['summary_outcome']
+    else:
+        return {}  # Fulltext completion is tied to the summary inventory it processed.
+    return progress
+
+
+def precedent_receipt(day):
+    progress = precedent_progress(day)
+    if os.environ.get('SUMMARY_OUTCOME') in DONE and os.environ.get('SUMMARY_PUBLISHED') == 'true':
+        key = os.environ.get('SUMMARY_SAVED_KEY', '')
+        if re.fullmatch(PREC_CACHE_KEYS['summary'], key):
+            progress.update(summary_cache_key=key, summary_outcome=os.environ['SUMMARY_OUTCOME'])
+    if os.environ.get('FULLTEXT_OUTCOME') == 'COMPLETE' and os.environ.get('FULLTEXT_FINAL') in ('PUBLISHED', 'NO_DELTA'):
+        key = os.environ.get('FULLTEXT_SAVED_KEY', '')
+        if re.fullmatch(PREC_CACHE_KEYS['fulltext'], key):
+            progress['fulltext_cache_key'] = key
+    if not progress:
+        return None
+    progress['progress_on'] = day.isoformat()
+    if (progress.get('summary_cache_key') and progress.get('fulltext_cache_key')
+            and os.environ.get('COMMITTEE_PUBLISHED') == 'true'):
+        progress['complete_on'] = day.isoformat()
+    return progress
+
+
 def write_receipt(collector, day):
     if collector == 'law':
         root = Path('auto/official-all')
@@ -108,11 +145,9 @@ def write_receipt(collector, day):
                  'publish_on_cap': any(status == 'COMPLETE' and same_week(day, start)
                                        for start, status in starts)}
     elif collector == 'prec':
-        if (os.environ['SUMMARY_OUTCOME'] not in DONE or os.environ['COMMITTEE_COMPLETE'] != 'true'
-                or os.environ['FULLTEXT_OUTCOME'] != 'COMPLETE'
-                or os.environ['FULLTEXT_FINAL'] not in ('PUBLISHED', 'NO_DELTA')):
+        value = precedent_receipt(day)
+        if value is None:
             return
-        value = {'complete_on': day.isoformat()}
     else:
         from collect_extra import next_work_day
         next_day = next_work_day(Path('auto/extra-collection'), day)
@@ -125,10 +160,17 @@ def write_receipt(collector, day):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('check', 'record', 'check-weekly-cache'))
+    parser.add_argument('action', choices=('check', 'record', 'check-weekly-cache', 'resume-prec'))
     parser.add_argument('collector', choices=COLLECTION_WEEKDAYS)
     args = parser.parse_args()
     try:
+        if args.action == 'resume-prec':
+            if args.collector != 'prec':
+                parser.error('resume-prec requires the prec collector')
+            progress = precedent_progress(date.fromisoformat(os.environ['COLLECT_KST_DAY']))
+            write_outputs(summary=progress.get('summary_outcome', ''),
+                          fulltext=str('fulltext_cache_key' in progress).lower())
+            return 0
         if args.action == 'check-weekly-cache':
             day = date.fromisoformat(os.environ['COLLECT_KST_DAY'])
             if os.environ.get('FORCE') != 'true' and weekly_checkpoint_complete(args.collector, day):

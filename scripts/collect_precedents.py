@@ -359,6 +359,10 @@ def main():
     ap.add_argument('--committee', action='store_true')
     ap.add_argument('--committee-out', type=Path, default=Path('auto/committee-collection'))
     ap.add_argument('--fulltext', action='store_true')
+    ap.add_argument('--resume-summary', choices=('COMPLETE', 'PASS_DONE'),
+                    help='reuse the completed summary checkpoint matched by the workflow receipt')
+    ap.add_argument('--resume-fulltext', action='store_true',
+                    help='reuse fulltext completion matched by the workflow receipt')
     ap.add_argument('--fulltext-out', type=Path, default=Path('auto/fulltext-collection'))
     ap.add_argument('--fulltext-max-seconds', type=float, default=7200)
     ap.add_argument('--scope', choices=('tax', 'all'), default='all')
@@ -373,6 +377,9 @@ def main():
     ap.add_argument('--may-publish-partial', help='check release coverage for comma-separated targets; no collection')
     ap.add_argument('--summary', action='store_true', help='offline manifest summary; no collection')
     args = ap.parse_args()
+    if (args.resume_summary and args.reconcile_only
+            or args.resume_fulltext and not (args.resume_summary and args.fulltext)):
+        ap.error('incompatible receipt resume options')
     if args.summary:
         print(json.dumps(summary(args.out), ensure_ascii=False))
         return 0
@@ -411,7 +418,7 @@ def main():
     extra = min(args.seconds, 15600) if args.fulltext else min(args.seconds, 16200) if args.committee else args.seconds
     deadline = started + extra
     reconcile = args.reconcile_only
-    if args.weekly_reconcile and (args.out / 'manifest.json').exists():
+    if args.weekly_reconcile and not args.resume_summary and (args.out / 'manifest.json').exists():
         from datetime import datetime
         m = json.loads((args.out / 'manifest.json').read_text())
         previous = m.get('reconciliation', {}).get('date')
@@ -432,12 +439,13 @@ def main():
         return Client(credential, seconds=remaining, interval=max(1.0, args.interval), daily=daily)
 
     try:
-        state = run(args.out, args.scope, seconds, factory, min_days=args.min_days, reconcile=reconcile)
+        state = args.resume_summary or run(args.out, args.scope, seconds, factory, min_days=args.min_days,
+                                           reconcile=reconcile)
         write_outputs(state)
         if not reconcile:
             if args.committee:
                 run_committee(state, args.committee_out, deadline, factory, min_days=args.min_days)
-            if args.fulltext:
+            if args.fulltext and not args.resume_fulltext:
                 run_fulltext('PAUSED' if daily.stopped else state, args, deadline, factory)
         finish_daily_calls(daily)
         if daily.stopped:
