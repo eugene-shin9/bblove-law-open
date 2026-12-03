@@ -2,8 +2,9 @@ name: Collect administrative rules (law.go.kr DRF)
 on:
   workflow_dispatch:
   schedule:
-    # 매주 화요일 02:40 KST (월요일 17:40 UTC)
-    - cron: '40 17 * * 1'
+    - cron: '47 1 * * *'
+    - cron: '47 9 * * *'
+    - cron: '47 17 * * *'
 permissions: {}
 concurrency:
   group: law-go-kr-drf
@@ -24,16 +25,40 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+      - name: Decide whether this KST wake has work
+        id: schedule
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/collection_schedule.py check admrul
+      - name: Restore resumable checkpoint
+        if: steps.schedule.outputs.run == 'true'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: auto/admrul
+          key: admrul-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            admrul-v1-
+      - name: Check this week's completed checkpoint
+        id: weekly_cache
+        if: steps.schedule.outputs.run == 'true'
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+        run: python3 -I scripts/collection_schedule.py check-weekly-cache admrul
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        if: steps.schedule.outputs.run == 'true'
         with:
           python-version: '3.12'
       - name: Install the YAML parser the workflow-contract tests use (pinned)
+        if: steps.schedule.outputs.run == 'true'
         run: python -m pip install --disable-pip-version-check -q PyYAML==6.0.3
       - name: Offline tests and public-content guard before using credentials
+        if: steps.schedule.outputs.run == 'true'
         run: |
           python -I -m unittest discover -s tests
           python -I scripts/repo_guard.py
       - name: Check the credential is configured (value is never printed)
+        if: steps.schedule.outputs.run == 'true' && steps.weekly_cache.outputs.publish_only != 'true'
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: |
@@ -42,24 +67,22 @@ jobs:
             exit 1
           fi
           echo "::notice title=LAW_OC::configured"
-      - name: Restore resumable checkpoint
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: auto/admrul
-          key: admrul-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            admrul-v1-
       - name: Choose law.go.kr egress and check it answers (fails fast when blocked)
+        if: steps.schedule.outputs.run == 'true' && steps.weekly_cache.outputs.publish_only != 'true'
         id: egress
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
         uses: ./.github/actions/law-egress
         with:
           client-id: ${{ secrets.TS_CLIENT_ID }}
           audience: ${{ secrets.TS_AUDIENCE }}
           exit-node: ${{ secrets.TS_EXIT_NODE }}
       - name: Collect administrative rules (bounded; partial resumes next run)
+        if: steps.schedule.outputs.run == 'true' && steps.weekly_cache.outputs.publish_only != 'true'
         id: collect
         timeout-minutes: 60
         env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
           ADMRUL_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
           # Only this step goes through the exit node; empty means direct.
@@ -67,18 +90,18 @@ jobs:
         run: python src/bblove_admrul.py collect --out auto/admrul --seconds 3300 --partial-ok
       - name: Credential scan before caching or uploading anything
         id: scan_raw
-        if: always()
+        if: steps.schedule.outputs.run == 'true' && always()
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/admrul
       - name: Save checkpoint (only after a clean scan)
-        if: always() && steps.scan_raw.outcome == 'success'
+        if: steps.schedule.outputs.run == 'true' && always() && steps.scan_raw.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: auto/admrul
           key: admrul-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Build and verify assets, package with release-info
-        if: steps.collect.outputs.complete == 'true'
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
         run: |
           python src/bblove_admrul.py build --out auto/admrul --dest admrul-assets
           python src/bblove_admrul.py verify --dest admrul-assets
@@ -90,17 +113,17 @@ jobs:
           python -I scripts/release_info.py --release release --manifest auto/admrul/manifest.json --kind admrul
           (cd release && sha256sum -- * > SHA256SUMS)
       - name: Credential scan of the release payload
-        if: steps.collect.outputs.complete == 'true'
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py release admrul-assets auto/admrul
       - name: Build provenance attestation
-        if: steps.collect.outputs.complete == 'true'
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
           subject-path: release/*
       - name: Publish an immutable release (draft until every file is uploaded)
-        if: steps.collect.outputs.complete == 'true'
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -121,7 +144,7 @@ jobs:
           gh release edit "$tag" --draft=false --latest=false
           echo "Published $tag" >> "$GITHUB_STEP_SUMMARY"
       - name: Keep the newest 6 admrul releases
-        if: steps.collect.outputs.complete == 'true'
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -129,7 +152,7 @@ jobs:
             --jq '[.[] | select(.tagName | startswith("admrul-")) | select(.isDraft | not)] | sort_by(.createdAt) | reverse | .[6:] | .[].tagName' |
           while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
       - name: Progress (annotation; nothing is committed)
-        if: always()
+        if: steps.schedule.outputs.run == 'true' && always()
         run: |
           python3 - <<'PY'
           import json, collections, os, pathlib, re

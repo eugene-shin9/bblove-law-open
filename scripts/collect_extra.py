@@ -15,7 +15,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
 from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
                                  ExtraClient, collect, extra_daily_ceiling, open_checkpoint)
-from bblove_law_all import (collector_daily_calls, finish_daily_calls,
+from bblove_law_all import (collector_daily_calls, finish_daily_calls, now,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
 from bblove_treaty_collect import RUN_ERRORS
@@ -151,6 +151,14 @@ def verify(dest):
     return manifest
 
 
+def next_work_day(out, day):
+    for target in SCHEMAS:
+        checkpoint = open_checkpoint(out, target)
+        if not checkpoint.listed or checkpoint.counts()['remaining']:
+            return day
+    return open_checkpoint(out, 'trty').next_work_day(day)
+
+
 def run_collection(out, seconds):
     credential = os.environ.get('LAW_OC', '')
     if not credential:
@@ -215,7 +223,7 @@ def report_resume(sources):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('resume', 'collect', 'report', 'package', 'mark-published'))
+    parser.add_argument('action', choices=('resume', 'collect', 'report', 'package', 'mark-published', 'check-work'))
     parser.add_argument('--out', type=Path, default=Path('auto/extra-collection'))
     parser.add_argument('--dest', type=Path, default=Path('release-extra'))
     parser.add_argument('--scan-dir', type=Path, default=Path('auto/extra-release-scan'))
@@ -224,6 +232,12 @@ def main(argv=None):
     try:
         if args.action == 'resume':
             report_resume(download_and_restore(args.out, verify, summaries))
+        elif args.action == 'check-work':
+            day = now().date()
+            if next_work_day(args.out, day) > day:
+                write_outputs(skip='true')
+                with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+                    stream.write('남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
         elif args.action == 'collect':
             run_collection(args.out, args.seconds)
         elif args.action == 'report':

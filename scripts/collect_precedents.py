@@ -25,9 +25,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 from bblove_law_all import (Client, DAILY_CALL_CAP, DailyLedgerError, collector_daily_calls,
-                            finish_daily_calls, today)  # noqa: E402
+                            finish_daily_calls, now, scheduled_day_changed, today)  # noqa: E402
 from bblove_precedent_collect import (PERMANENT_FAILURES, collect, collect_fulltext, precedent_daily_ceiling,
                                       release_documents, save_manifest, verify_cache)  # noqa: E402
+
+from bblove_committee_release import committee_ready  # noqa: E402
 
 MIN_SLICE = 120  # do not start a new Client with less than two minutes left
 # The live catalog can change while it is being paged (new decisions are listed first by default).
@@ -51,11 +53,9 @@ def manifest_outcome(m):
         return 'PAUSED'
     if m.get('incremental', {}).get('recovery', {}).get('complete') is False:
         return 'PAUSED'
-    if m.get('status') == 'COMPLETE' and catalogs_done:
-        return 'COMPLETE'
     if m.get('stop_reason') or any(d.get('status') == 'PENDING' for d in docs) or not catalogs_done:
         return 'PAUSED'
-    return 'PASS_DONE'
+    return 'COMPLETE' if m.get('status') == 'COMPLETE' else 'PASS_DONE'
 
 
 def reset_catalog(out, targets=TARGET_ORDER):
@@ -117,7 +117,7 @@ def run(out, scope, total_seconds, client_factory, clock=time.monotonic, collect
     resets = 0
     while True:
         remaining = deadline - clock()
-        if remaining < MIN_SLICE:
+        if remaining < MIN_SLICE or scheduled_day_changed(now().date()):
             return 'PAUSED'
         if attempt.exists():
             attempt.unlink()  # only this invocation's failures count
@@ -297,7 +297,7 @@ def should_publish(manifest):
 
 
 def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, min_days=1):
-    state, new = 'SKIPPED', 0
+    state, new, ready = 'SKIPPED', 0, False
     try:
         if summary_state in ('COMPLETE', 'PASS_DONE'):
             state = run(out, 'all', max(0, deadline-clock()), factory, clock=clock,
@@ -306,6 +306,9 @@ def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, m
             if path.exists():
                 m = json.loads(path.read_text())
                 new = m.get('incremental', {}).get('new_documents', len(m['documents']))
+                ready = state in ('COMPLETE', 'PASS_DONE') and committee_ready(m)
+            if state in ('COMPLETE', 'PASS_DONE') and not ready:
+                state = 'PAUSED'
     except DailyLedgerError:
         raise
     except Exception:
@@ -314,7 +317,7 @@ def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, m
     target = os.environ.get('GITHUB_OUTPUT')
     if target:
         with open(target, 'a') as fh:
-            fh.write(f'committee_outcome={state}\ncommittee_complete={str(state in ("COMPLETE", "PASS_DONE")).lower()}\ncommittee_new={new}\n')
+            fh.write(f'committee_outcome={state}\ncommittee_complete={str(ready).lower()}\ncommittee_new={new}\n')
     return state
 
 
@@ -336,6 +339,16 @@ def run_fulltext(state, args, deadline, factory, clock=time.monotonic):
         with open(os.environ['GITHUB_OUTPUT'],'a') as fh:
             fh.write(f'fulltext_delta={count}\nfulltext_outcome={outcome}\n')
     return outcome
+
+
+def report_daily_pause():
+    message = '덜 받음(이어 받음) · DAILY_CALL_CAP'
+    for variable, line in (('GITHUB_OUTPUT', 'collection_progress=DAILY_CALL_CAP'),
+                           ('GITHUB_STEP_SUMMARY', message)):
+        if target := os.environ.get(variable):
+            with open(target, 'a', encoding='utf-8') as stream:
+                stream.write(line + '\n')
+    print(f'::notice::{message}')
 
 
 def main():
@@ -427,6 +440,8 @@ def main():
             if args.fulltext:
                 run_fulltext('PAUSED' if daily.stopped else state, args, deadline, factory)
         finish_daily_calls(daily)
+        if daily.stopped:
+            report_daily_pause()
     except DailyLedgerError as exc:
         print(str(exc))
         write_outputs('FAILED')

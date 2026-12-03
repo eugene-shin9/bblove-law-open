@@ -37,7 +37,10 @@ runs:
         EXIT_NODE: ${{ inputs.exit-node }}
       run: |
         set -euo pipefail
-        if [ -z "$CLIENT_ID$AUDIENCE$EXIT_NODE" ]; then
+        if [ -n "${COLLECT_KST_DAY:-}" ] && [ "$(TZ=Asia/Seoul date +%F)" != "$COLLECT_KST_DAY" ]; then
+          echo "mode=stale" >> "$GITHUB_OUTPUT"
+          echo "proxy=" >> "$GITHUB_OUTPUT"
+        elif [ -z "$CLIENT_ID$AUDIENCE$EXIT_NODE" ]; then
           echo "mode=direct" >> "$GITHUB_OUTPUT"
           echo "proxy=" >> "$GITHUB_OUTPUT"
           echo "::notice title=egress::mode=direct (Tailscale not configured)"
@@ -64,6 +67,7 @@ runs:
         tailscaled-args: --tun=userspace-networking --outbound-http-proxy-listen=127.0.0.1:1055
         args: --exit-node=${{ inputs.exit-node }}
     - name: Fail fast unless law.go.kr DRF answers through the chosen path
+      if: steps.mode.outputs.mode != 'stale'
       shell: bash
       env:
         PROXY: ${{ steps.mode.outputs.proxy }}
@@ -75,6 +79,9 @@ runs:
         if [ -n "$PROXY" ]; then args+=(--proxy "$PROXY"); fi
         code=000
         for attempt in 1 2 3; do
+          if [ -n "${COLLECT_KST_DAY:-}" ] && [ "$(TZ=Asia/Seoul date +%F)" != "$COLLECT_KST_DAY" ]; then
+            exit 0
+          fi
           code=$(curl "${args[@]}" "$url" 2>/dev/null) || code=000
           [ "$code" != "000" ] && break
           sleep 5
@@ -92,4 +99,7 @@ runs:
         if [ "$MODE" = "korea-exit" ] && [ "$country" != "KR" ] && [ "$country" != "unknown" ]; then
           echo "::error title=egress::exit node is not in Korea (country=$country)"
           exit 1
+        fi
+        if [ -n "${COLLECT_KST_DAY:-}" ]; then
+          sleep 1  # Keep the first collector request spaced from the reachability probe.
         fi

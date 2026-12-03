@@ -32,6 +32,7 @@ class CollectorDailyCalls(unittest.TestCase):
         self.root = Path(temp.name)
         self.out = self.root / 'cache'
         self.summary = self.root / 'summary'
+        self.output = self.root / "outputs"
         self.now = MONDAY
         self.sent = []
         self.entered = []
@@ -61,7 +62,7 @@ class CollectorDailyCalls(unittest.TestCase):
         name = 'ADMRUL' if admin else 'PRECEDENT'
         argv = ['collector', 'collect', '--partial-ok'] if admin else ['collector']
         with (patch.dict(os.environ, {'LAW_OC': 'synthetic-credential', f'{name}_DAILY_CALLS': str(cap),
-                                     'GITHUB_STEP_SUMMARY': str(self.summary)}, clear=True),
+                                     'GITHUB_STEP_SUMMARY': str(self.summary), 'GITHUB_OUTPUT': str(self.output)}, clear=True),
               patch.object(module, 'today', side_effect=lambda: self.now.strftime('%Y%m%d')),
               patch.object(sys, 'argv', [*argv, '--out', str(self.out)]),
               patch.object(module, 'Client', side_effect=lambda _, **kw: self.client(source, **kw))):
@@ -78,6 +79,8 @@ class CollectorDailyCalls(unittest.TestCase):
         self.assertEqual(self.manifest()['status'], 'INCOMPLETE')
         self.assertEqual(self.manifest()['stop_reason'], 'DAILY_CALL_CAP')
         self.assertIn('오늘 5/5 (DAILY_CALL_CAP)', self.summary.read_text())
+        self.assertIn('덜 받음(이어 받음) · DAILY_CALL_CAP', self.summary.read_text())
+        self.assertIn('collection_progress=DAILY_CALL_CAP', self.output.read_text())
         first = set(self.sent)
         self.sent.clear()
         self.assertEqual(self.invoke(precedents, source, 5), 0)

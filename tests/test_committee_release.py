@@ -15,6 +15,7 @@ from test_committee_collect import Client, ROW, DETAIL
 from bblove_precedent_collect import collect, validated
 import bblove_committee_release as committee
 from bblove_committee_release import gate, export, verify, FIELDS, pii_text_dash, _DASHES_WIDE
+import committee_release as cli
 from committee_release import needs_publication
 import collect_precedents as wrapper
 from workflow_contract import load_workflow
@@ -177,6 +178,52 @@ class CommitteeReleaseTests(unittest.TestCase):
             output=Path(t+'/outputs').read_text()
             self.assertTrue(output.startswith('outcome=COMPLETE\ncomplete=true\n'))
             self.assertIn('committee_outcome=FAILED',output)
+
+    def test_pending_checkpoint_with_stale_complete_status_is_not_publishable(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t)
+            self.assertTrue(collect(Hundred({}), out, '20261103', targets=('decc',)))
+            path = out / 'manifest.json'
+            manifest = json.loads(path.read_text())
+            manifest['documents'][0]['status'] = 'PENDING'
+            path.write_text(json.dumps(manifest))
+            self.assertEqual(manifest['status'], 'COMPLETE')
+            self.assertEqual(wrapper.manifest_outcome(manifest), 'PAUSED')
+            with self.assertRaisesRegex(ValueError, '^COMMITTEE_INCOMPLETE$'):
+                export(out, out / 'release')
+            output = out / 'output'
+            with patch.dict(os.environ, {'GITHUB_OUTPUT': str(output)}), \
+                    patch.object(wrapper, 'run', return_value='COMPLETE'):
+                self.assertEqual(wrapper.run_committee('COMPLETE', out, 200, lambda _: None), 'PAUSED')
+            self.assertIn('committee_complete=false', output.read_text())
+
+    def test_release_failures_report_safe_reasons_in_all_modes(self):
+        prepare = ('COMMITTEE_INCOMPLETE', 'COMMITTEE_TARGET', 'CACHE_SHA_MISMATCH',
+                   'COMMITTEE_RECORD_SHAPE', 'COMMITTEE_RECORD_TYPE', 'COMMITTEE_IDENTITY',
+                   'COMMITTEE_DATE', 'COMMITTEE_URL', 'COMMITTEE_PRIVACY_GATE',
+                   'COMMITTEE_EXCLUSION_RATE_EXCEEDED')
+        verify = ('COMMITTEE_INVENTORY', 'COMMITTEE_KIND', 'COMMITTEE_COUNTS',
+                  'COMMITTEE_REASONS', 'COMMITTEE_DUPLICATE_OR_ENCODING', 'COMMITTEE_HASH')
+        cases = [('--source', 'prepare', ValueError(code), code) for code in prepare]
+        cases.extend(('--verify', 'verify', ValueError(code), code) for code in verify)
+        cases.extend((
+            ('--source', 'prepare', FileExistsError('path with spaces'), 'FileExistsError'),
+            ('--decide', 'last_manifest', ValueError('COMMITTEE_RELEASE_KIND'), 'COMMITTEE_RELEASE_KIND'),
+            ('--decide', 'last_manifest', KeyError('untrusted key'), 'KeyError'),
+            ('--decide', 'last_manifest', cli.subprocess.CalledProcessError(1, ['gh']), 'CalledProcessError'),
+        ))
+        for flag, method, failure, reason in cases:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as t:
+                summary = Path(t) / 'summary'
+                output = io.StringIO()
+                args = [flag, t] if flag == '--source' else [flag]
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}), \
+                        patch.object(sys, 'argv', ['committee_release.py', *args]), \
+                        patch.object(cli, method, side_effect=failure), contextlib.redirect_stdout(output):
+                    self.assertEqual(cli.main(), 1)
+                code = f'COMMITTEE_RELEASE_FAILED:{reason}'
+                self.assertEqual(output.getvalue(), f'::error::{code}\n')
+                self.assertEqual(summary.read_text(), f'{code}\n')
 
     def test_workflow_separate_release_and_scan(self):
         path=Path(__file__).parents[1]/'.github/workflows/collect-precedents.yml'
