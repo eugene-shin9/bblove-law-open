@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect, package and report the extra DRF catalogs."""
 import argparse
+from json import JSONDecodeError
 from datetime import datetime
 import hashlib
 import os
@@ -20,6 +21,45 @@ from bblove_law_all import (collector_daily_calls, finish_daily_calls, now,
 from bblove_storage import strict_json
 from bblove_treaty_collect import RUN_ERRORS
 from extra_release_resume import download_and_restore, write_resume_bundle
+
+
+# Accept only fixed codes emitted by the collector and its checkpoint, transport and ledger.
+# Exception messages from parsers, the filesystem or subprocesses can contain source data.
+COLLECT_ERROR_CODES = frozenset({
+    'LAW_OC_NOT_AVAILABLE', 'EXTRA_DAILY_CALLS_INVALID', 'EXTRA_CALL_COUNT_MISMATCH',
+    'DAILY_CALL_LEDGER_INVALID', 'DAILY_CALL_LEDGER_IO_FAILED',
+    'DAILY_CALL_REMOTE_LEDGER_REQUIRED', 'DAILY_CALL_REMOTE_LEDGER_INVALID',
+    'DAILY_CALL_REMOTE_LEDGER_FAILED', 'LAW_ALL_DAILY_CALLS_INVALID',
+    'EXTRA_SERIAL_INVALID', 'EXTRA_TOTAL_INVALID', 'EXTRA_DATE_INVALID',
+    'EXTRA_OBJECT_MISSING', 'EXTRA_LIST_ROWS_INVALID', 'EXTRA_LIST_ROW_INVALID',
+    'EXTRA_CATALOG_TOTAL_MISMATCH', 'EXTRA_CHECKPOINT_INVALID',
+    'EXTRA_CHECKPOINT_OUTCOMES_INVALID', 'EXTRA_CHECKPOINT_RAW_INVALID',
+    'EXTRA_CHECKPOINT_PRIVACY', 'RESUME_SOURCE_INVALID', 'REQUEST_FAILED_AFTER_RETRIES',
+    'TREATY_CHECKPOINT_RESTART_INVALID', 'TREATY_CHECKPOINT_TOTAL_INVALID',
+    'TREATY_CHECKPOINT_ROW_INVALID', 'TREATY_CHECKPOINT_REFRESH_INVALID',
+    'TREATY_CHECKPOINT_LIST_INVALID', 'TREATY_CHECKPOINT_RETRY_INVALID',
+    'TREATY_CHECKPOINT_OUTCOME_INVALID', 'TREATY_CHECKPOINT_RAW_INVALID',
+    'TREATY_CHECKPOINT_PRIVACY',
+})
+
+COLLECT_ERROR_TYPES = (
+    (JSONDecodeError, 'JSON_INVALID'),
+    (UnicodeError, 'ENCODING_INVALID'),
+    (RecursionError, 'NESTING_LIMIT'),
+    (OSError, 'IO_ERROR'),
+    (SubprocessError, 'SUBPROCESS_ERROR'),
+    (LookupError, 'LOOKUP_ERROR'),
+    (TypeError, 'TYPE_ERROR'),
+    (AttributeError, 'ATTRIBUTE_ERROR'),
+    (ValueError, 'INVALID_VALUE'),
+)
+
+
+def collect_failure_reason(exc):
+    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in COLLECT_ERROR_CODES:
+        return exc.args[0]
+    return next((code for kind, code in COLLECT_ERROR_TYPES if isinstance(exc, kind)),
+                'UNEXPECTED_ERROR')
 
 
 def summaries(out):
@@ -159,14 +199,13 @@ def next_work_day(out, day):
     return open_checkpoint(out, 'trty').next_work_day(day)
 
 
-def run_collection(out, seconds):
+def run_collection(out, seconds, attempts):
     credential = os.environ.get('LAW_OC', '')
     if not credential:
         raise ValueError('LAW_OC_NOT_AVAILABLE')
     daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
     try:
         client = ExtraClient(credential, seconds=seconds, daily=daily)
-        attempts = {}
         reason = collect(client, out, attempts=attempts)
         counted = sum(sum(counts.values()) for counts in attempts.values())
         if counted != client.calls:
@@ -229,6 +268,7 @@ def main(argv=None):
     parser.add_argument('--scan-dir', type=Path, default=Path('auto/extra-release-scan'))
     parser.add_argument('--seconds', type=int, default=COLLECTION_SECONDS)
     args = parser.parse_args(argv)
+    attempts = {}
     try:
         if args.action == 'resume':
             report_resume(download_and_restore(args.out, verify, summaries))
@@ -239,7 +279,7 @@ def main(argv=None):
                 with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
                     stream.write('남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
         elif args.action == 'collect':
-            run_collection(args.out, args.seconds)
+            run_collection(args.out, args.seconds, attempts)
         elif args.action == 'report':
             report(args.out)
         elif args.action == 'package':
@@ -249,14 +289,25 @@ def main(argv=None):
         else:
             save(args.out / 'published.json', summaries(args.out))
     except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError,
-            SubprocessError, zipfile.BadZipFile):
+            SubprocessError, zipfile.BadZipFile) as exc:
         message = ('RESUME_SOURCE_INVALID' if args.action == 'resume' else
                    'EXTRA_' + args.action.upper().replace('-', '_') + '_FAILED')
+        if args.action == 'collect':
+            # Fixed order: trty list/detail, expc list/detail, detc list/detail.
+            counts = [attempts.get(target, {}).get(kind, 0)
+                      for target in TARGETS for kind in ('list', 'detail')]
+            message += ':' + collect_failure_reason(exc) + ' ' + ' '.join(map(str, counts))
+            print(message, flush=True)
         summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary and args.action != 'report':
-            with open(summary, 'a', encoding='utf-8') as stream:
-                stream.write(f'\n- {message}\n')
-        print(message)
+            try:
+                with open(summary, 'a', encoding='utf-8') as stream:
+                    stream.write(f'\n- {message}\n')
+            except OSError:
+                if args.action != 'collect':
+                    raise
+        if args.action != 'collect':
+            print(message)
         return 1
     return 0
 

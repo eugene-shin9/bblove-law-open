@@ -1,3 +1,4 @@
+from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from bblove_extra_collect import (COLLECTION_SECONDS, REQUEST_INTERVAL_SECONDS, 
                                  ExtraClient, SCHEMAS, collect, extra_daily_ceiling)
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
-from collect_extra import package, summaries, verify
+from collect_extra import main, package, summaries, verify
 
 
 CREDENTIAL = 'fake-offline-law-credential'
@@ -78,6 +79,36 @@ class Extra(unittest.TestCase):
         client.interval = 0
         with patch('bblove_extra_collect.TARGETS', tuple(SCHEMAS)):
             return collect(client, self.out), transport.calls
+
+    def test_collect_logs_catalog_failure_without_source_data(self):
+        transport = Transport([listing('detc', ['01'], total=2)])
+        summary = self.root / 'summary'
+        output = io.StringIO()
+        with patch.dict(os.environ, {'LAW_OC': CREDENTIAL, 'GITHUB_STEP_SUMMARY': str(summary),
+                                     'COLLECT_KST_DAY': ''}), patch(
+                'collect_extra.collector_daily_calls', return_value=law.DailyCalls(self.out, 10)), patch(
+                'collect_extra.ExtraClient', side_effect=lambda *args, **kwargs:
+                ExtraClient(*args, transport=transport, **kwargs)), patch(
+                'bblove_extra_collect.TARGETS', ('detc',)), redirect_stdout(output):
+            self.assertEqual(main(['collect', '--out', str(self.out)]), 1)
+        message = 'EXTRA_COLLECT_FAILED:EXTRA_CATALOG_TOTAL_MISMATCH 0 0 0 0 1 0'
+        self.assertTrue(output.getvalue().endswith(message + '\n'))
+        self.assertIn(message, summary.read_text())
+        self.assertEqual(transport.calls, [('lawSearch.do', 'detc', None)])
+
+    def test_collect_logs_only_fixed_codes_even_if_summary_is_unwritable(self):
+        output = io.StringIO()
+        for error, reason in ((ValueError('SOURCE_TEXT_IS_NOT_A_CODE'), 'INVALID_VALUE'),
+                              (OSError('private/path'), 'IO_ERROR'),
+                              (RecursionError('source text'), 'NESTING_LIMIT')):
+            with self.subTest(reason=reason), patch.dict(
+                    os.environ, {'GITHUB_STEP_SUMMARY': str(self.root)}), patch(
+                    'collect_extra.run_collection', side_effect=error), redirect_stdout(output):
+                self.assertEqual(main(['collect', '--out', str(self.out)]), 1)
+        self.assertEqual(output.getvalue().splitlines(), [
+            f'EXTRA_COLLECT_FAILED:{reason} 0 0 0 0 0 0'
+            for reason in ('INVALID_VALUE', 'IO_ERROR', 'NESTING_LIMIT')
+        ])
 
     def test_cap_and_resume_preserve_exact_bytes_in_order(self):
         doc = detail('expc', '02')
