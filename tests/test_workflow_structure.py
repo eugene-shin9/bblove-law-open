@@ -59,6 +59,15 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertEqual(restore['restore-keys'].strip(), restore['key'].split('${{ github.run_id }}')[0])
         self.assertEqual(step_by_id(j, 'collect')['env']['LAW_OC'], '${{ secrets.LAW_OC }}')
 
+    def test_precedent_weekly_reconciliation_is_enabled_for_dispatch(self):
+        from workflow_contract import job, step_by_id
+        wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')
+        self.assertIn('workflow_dispatch', wf['on'])
+        collect = step_by_id(job(wf, 'collect'), 'collect')
+        self.assertEqual(collect['env']['WEEKLY_RECONCILE'], 'true')
+        self.assertIn('if [ "$WEEKLY_RECONCILE" = "true" ]; then flags+=(--weekly-reconcile); fi', collect['run'])
+        self.assertIn('"${flags[@]}"', collect['run'])
+
     def test_law_collector_resume_schedule_and_permissions(self):
         from workflow_contract import job, steps, step_by_id
         wf = load_workflow(ROOT / '.github/workflows/collect-law-all.yml')
