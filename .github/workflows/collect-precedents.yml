@@ -128,7 +128,7 @@ jobs:
         timeout-minutes: 320
         env:
           COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
-          WEEKLY_RECONCILE: ${{ github.event_name == 'schedule' }}
+          WEEKLY_RECONCILE: 'true'
           PRECEDENT_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
           RESUME_SUMMARY: ${{ steps.resume.outputs.summary }}
