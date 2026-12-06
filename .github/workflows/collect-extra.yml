@@ -44,6 +44,7 @@ jobs:
           restore-keys: |
             extra-v1-
       - name: Compare cached and published checkpoints
+        id: resume
         if: steps.schedule.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,7 +95,7 @@ jobs:
         run: python -I scripts/collect_extra.py collect
       - name: Scan the checkpoint inputs
         id: scan
-        if: steps.schedule.outputs.run == 'true' && (!cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure' || steps.extra_work.outputs.skip == 'true'))
+        if: steps.schedule.outputs.run == 'true' && (!cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure' || steps.extra_work.outputs.skip == 'true' || steps.resume.outputs.discarded == 'true'))
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/extra-collection

@@ -59,6 +59,20 @@ class WorkflowStructureTests(unittest.TestCase):
             self.assertEqual(restore['restore-keys'].strip(), restore['key'].split('${{ github.run_id }}')[0])
         self.assertEqual(step_by_id(j, 'collect')['env']['LAW_OC'], '${{ secrets.LAW_OC }}')
 
+    def test_public_collection_step_names_match_monitoring_contract(self):
+        from workflow_contract import job, step_by_id
+        names = {
+            'collect-extra.yml': 'Collect extra targets',
+            'collect-law-all.yml': 'Collect current editions (bounded to less than 60 minutes; resumes next run)',
+            'collect-admrul.yml': 'Collect administrative rules (bounded; partial resumes next run)',
+            'collect-mofe.yml': 'Collect replies (1.5 s pacing; partial resumes next run)',
+            'collect-precedents.yml': 'Collect (up to 5 hours; resumes next run)',
+        }
+        for filename, name in names.items():
+            with self.subTest(workflow=filename):
+                workflow = load_workflow(ROOT / '.github/workflows' / filename)
+                self.assertEqual(step_by_id(job(workflow, 'collect'), 'collect')['name'], name)
+
     def test_precedent_weekly_reconciliation_is_enabled_for_dispatch(self):
         from workflow_contract import job, step_by_id
         wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')

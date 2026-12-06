@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect, package and report the extra DRF catalogs."""
 import argparse
-from json import JSONDecodeError, dumps
+from json import dumps
 from datetime import datetime
 import hashlib
 import os
@@ -20,46 +20,7 @@ from bblove_law_all import (collector_daily_calls, finish_daily_calls, now,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
 from bblove_treaty_collect import RUN_ERRORS
-from extra_release_resume import download_and_restore, write_resume_bundle
-
-
-# Accept only fixed codes emitted by the collector and its checkpoint, transport and ledger.
-# Exception messages from parsers, the filesystem or subprocesses can contain source data.
-COLLECT_ERROR_CODES = frozenset({
-    'LAW_OC_NOT_AVAILABLE', 'EXTRA_DAILY_CALLS_INVALID', 'EXTRA_CALL_COUNT_MISMATCH',
-    'DAILY_CALL_LEDGER_INVALID', 'DAILY_CALL_LEDGER_IO_FAILED',
-    'DAILY_CALL_REMOTE_LEDGER_REQUIRED', 'DAILY_CALL_REMOTE_LEDGER_INVALID',
-    'DAILY_CALL_REMOTE_LEDGER_FAILED', 'LAW_ALL_DAILY_CALLS_INVALID',
-    'EXTRA_SERIAL_INVALID', 'EXTRA_TOTAL_INVALID', 'EXTRA_DATE_INVALID',
-    'EXTRA_OBJECT_MISSING', 'EXTRA_LIST_ROWS_INVALID', 'EXTRA_LIST_ROW_INVALID',
-    'EXTRA_CATALOG_TOTAL_MISMATCH', 'EXTRA_CHECKPOINT_INVALID',
-    'EXTRA_CHECKPOINT_OUTCOMES_INVALID', 'EXTRA_CHECKPOINT_RAW_INVALID',
-    'EXTRA_CHECKPOINT_PRIVACY', 'RESUME_SOURCE_INVALID', 'REQUEST_FAILED_AFTER_RETRIES',
-    'TREATY_CHECKPOINT_RESTART_INVALID', 'TREATY_CHECKPOINT_TOTAL_INVALID',
-    'TREATY_CHECKPOINT_ROW_INVALID', 'TREATY_CHECKPOINT_REFRESH_INVALID',
-    'TREATY_CHECKPOINT_LIST_INVALID', 'TREATY_CHECKPOINT_RETRY_INVALID',
-    'TREATY_CHECKPOINT_OUTCOME_INVALID', 'TREATY_CHECKPOINT_RAW_INVALID',
-    'TREATY_CHECKPOINT_PRIVACY',
-})
-
-COLLECT_ERROR_TYPES = (
-    (JSONDecodeError, 'JSON_INVALID'),
-    (UnicodeError, 'ENCODING_INVALID'),
-    (RecursionError, 'NESTING_LIMIT'),
-    (OSError, 'IO_ERROR'),
-    (SubprocessError, 'SUBPROCESS_ERROR'),
-    (LookupError, 'LOOKUP_ERROR'),
-    (TypeError, 'TYPE_ERROR'),
-    (AttributeError, 'ATTRIBUTE_ERROR'),
-    (ValueError, 'INVALID_VALUE'),
-)
-
-
-def collect_failure_reason(exc):
-    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in COLLECT_ERROR_CODES:
-        return exc.args[0]
-    return next((code for kind, code in COLLECT_ERROR_TYPES if isinstance(exc, kind)),
-                'UNEXPECTED_ERROR')
+from extra_release_resume import collect_failure_reason, download_and_restore, write_resume_bundle
 
 
 def summaries(out):
