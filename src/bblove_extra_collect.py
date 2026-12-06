@@ -263,11 +263,15 @@ class Checkpoint:
             if (not self.listed or self.errors.keys() - self.ids.keys()
                     or any(value not in ('FAILED', 'EXCLUDED') for value in self.errors.values())):
                 raise ValueError('EXTRA_CHECKPOINT_OUTCOMES_INVALID')
-        pending = catalog.get('pending_detail_date_missing')
-        if pending is not None:
-            if not isinstance(pending, str) or not self.listed or pending not in self.ids or pending in self.errors:
+        self.pending_detail = catalog.get('pending_detail_date_missing')
+        if 'pending_detail_date_missing' in catalog:
+            pending = self.pending_detail
+            if not isinstance(pending, str) or not self.listed or pending not in self.ids:
                 raise ValueError('EXTRA_CHECKPOINT_INVALID')
-            self.stats['detail_date_missing'] += self.raw_path(pending).is_file()
+            if pending in self.errors:
+                self.pending_detail = None
+            else:
+                self.stats['detail_date_missing'] += self.raw_path(pending).is_file()
 
     @property
     def catalog_rows(self):
@@ -280,6 +284,7 @@ class Checkpoint:
     def save_catalog(self, **pending):
         save_manifest(self.catalog_path, {'total': self.total, 'page': self.page, 'ids': self.ids,
                                           **self.stats, **pending})
+        self.pending_detail = pending.get('pending_detail_date_missing')
 
     def raw_path(self, sid):
         return self.out / 'raw' / f'{sid}.json'
@@ -287,6 +292,8 @@ class Checkpoint:
     def record(self, sid, status):
         self.errors[sid] = status
         save(self.errors_path, self.errors)
+        if sid == self.pending_detail:
+            self.save_catalog()
 
     def read(self, sid):
         path = self.raw_path(sid)
@@ -347,6 +354,8 @@ class Checkpoint:
                 if missing_date:
                     # After an interruption, the raw file tells the loader whether to count this receipt.
                     self.save_catalog(pending_detail_date_missing=sid)
+                elif sid == self.pending_detail:
+                    self.save_catalog()
                 write_raw(self.raw_path(sid), raw)
                 if missing_date:
                     self.stats['detail_date_missing'] += 1

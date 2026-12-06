@@ -11,7 +11,7 @@ from bblove_extra_collect import collect
 from bblove_treaty_collect import (LANGUAGES, LENGTH_BINS, MAX_SHAPE_PATHS, MULTILATERAL_ROOT,
                                   QUERIES, ROOT, TreatyCheckpoint)
 from collect_extra import main, package, report, summaries, verify
-from extra_release_resume import latest_release, restore
+from extra_release_resume import DISCARD_FILE, latest_release, restore
 
 
 SATURDAY = datetime(2026, 12, 5, 13, tzinfo=law.KST)
@@ -505,6 +505,26 @@ class TreatyTests(unittest.TestCase):
                                             detail('expc', '1'), listing('detc', [])], out=other)
         self.assertEqual(result, 'DETAILS_ATTEMPTED')
         self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['1'])
+
+    def test_resume_discards_treaty_error_discovered_only_by_counts(self):
+        self.run_collect([*query_responses(['1']), treaty('1', '한글'), treaty('1', 'English'),
+                          listing('expc', []), listing('detc', [])])
+        dest = self.root / 'release'
+        package(self.out, dest, self.root / 'scan')
+        clean = self.root / 'clean'
+        restore(clean, dest, TAG, verify, summaries)
+        cp = TreatyCheckpoint(self.out)
+        law.save(cp.run_error_path, {'fixture': True})
+        with self.assertRaisesRegex(ValueError, '^TREATY_RUN_ERROR_INVALID$'):
+            TreatyCheckpoint(self.out).counts()
+        sha = 'd' * 40
+        with patch.dict(os.environ, {'GITHUB_SHA': sha}):
+            sources = restore(self.out, dest, TAG, verify, summaries)
+        self.assertEqual(sources['trty'], f'Release {TAG}')
+        self.assertEqual(summaries(self.out)['trty'], summaries(clean)['trty'])
+        self.assertFalse(cp.run_error_path.exists())
+        self.assertEqual(json.loads((self.out / DISCARD_FILE).read_bytes()),
+                         {'trty': {'sha': sha, 'count': 1}})
 
     def test_release_order_includes_incomplete_release(self):
         self.assertEqual(latest_release('law-20261205\t2026-12-06T00:00:00Z\n'
