@@ -1,15 +1,16 @@
 """Publish and restore the checkpoint state that is absent from the public data ZIPs."""
+from contextlib import ExitStack
 from datetime import datetime
+from json import JSONDecodeError
 import os
 from pathlib import Path
 import re
-from shutil import rmtree
 import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
 from bblove_extra_collect import EXTRA_DIAGNOSTIC_DEFAULTS, SCHEMAS, TARGETS, open_checkpoint
-from bblove_law_all import save, write_raw
+from bblove_law_all import save, write_outputs, write_raw
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import MAX_BYTES
 from bblove_treaty_collect import legacy_multilateral_failure
@@ -20,6 +21,50 @@ EXTRA_RAW = re.compile(r'raw/([0-9]{1,12})\.json')
 TREATY_RAW = re.compile(r'raw/([0-9]{1,12})/(ko|en)\.json')
 STATE_FILES = ('catalog.json', 'outcomes.json')
 TREATY_STATE_FILES = (*STATE_FILES, 'run-error.json')
+
+
+DISCARD_FILE = 'local-checkpoint-discards.json'
+MAX_DISCARD_PROGRESS = 3000
+GIT_SHA = re.compile(r'[0-9a-f]{40}')
+
+
+# Accept only fixed codes emitted by the collector and its checkpoint, transport and ledger.
+# Exception messages from parsers, the filesystem or subprocesses can contain source data.
+COLLECT_ERROR_CODES = frozenset({
+    'LAW_OC_NOT_AVAILABLE', 'EXTRA_DAILY_CALLS_INVALID', 'EXTRA_CALL_COUNT_MISMATCH',
+    'DAILY_CALL_LEDGER_INVALID', 'DAILY_CALL_LEDGER_IO_FAILED',
+    'DAILY_CALL_REMOTE_LEDGER_REQUIRED', 'DAILY_CALL_REMOTE_LEDGER_INVALID',
+    'DAILY_CALL_REMOTE_LEDGER_FAILED', 'LAW_ALL_DAILY_CALLS_INVALID',
+    'EXTRA_SERIAL_INVALID', 'EXTRA_TOTAL_INVALID', 'EXTRA_DATE_INVALID',
+    'EXTRA_OBJECT_MISSING', 'EXTRA_LIST_ROWS_INVALID', 'EXTRA_LIST_ROW_INVALID',
+    'EXTRA_CATALOG_TOTAL_MISMATCH', 'EXTRA_CHECKPOINT_INVALID',
+    'EXTRA_CHECKPOINT_OUTCOMES_INVALID', 'EXTRA_CHECKPOINT_RAW_INVALID',
+    'EXTRA_CHECKPOINT_PRIVACY', 'RESUME_SOURCE_INVALID', 'REQUEST_FAILED_AFTER_RETRIES',
+    'TREATY_CHECKPOINT_RESTART_INVALID', 'TREATY_CHECKPOINT_TOTAL_INVALID',
+    'TREATY_CHECKPOINT_ROW_INVALID', 'TREATY_CHECKPOINT_REFRESH_INVALID',
+    'TREATY_CHECKPOINT_LIST_INVALID', 'TREATY_CHECKPOINT_RETRY_INVALID',
+    'TREATY_CHECKPOINT_OUTCOME_INVALID', 'TREATY_CHECKPOINT_RAW_INVALID',
+    'TREATY_CHECKPOINT_PRIVACY',
+})
+
+COLLECT_ERROR_TYPES = (
+    (JSONDecodeError, 'JSON_INVALID'),
+    (UnicodeError, 'ENCODING_INVALID'),
+    (RecursionError, 'NESTING_LIMIT'),
+    (OSError, 'IO_ERROR'),
+    (subprocess.SubprocessError, 'SUBPROCESS_ERROR'),
+    (LookupError, 'LOOKUP_ERROR'),
+    (TypeError, 'TYPE_ERROR'),
+    (AttributeError, 'ATTRIBUTE_ERROR'),
+    (ValueError, 'INVALID_VALUE'),
+)
+
+
+def collect_failure_reason(exc):
+    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in COLLECT_ERROR_CODES:
+        return exc.args[0]
+    return next((code for kind, code in COLLECT_ERROR_TYPES if isinstance(exc, kind)),
+                'UNEXPECTED_ERROR')
 
 
 def seeded_paths(checkpoint):
@@ -161,11 +206,93 @@ def score(cp, target):
     return len(seeded_paths(cp)), len(cp.errors), cp.listed, cp.catalog_rows
 
 
+def local_progress(out):
+    scores, sources, broken = {}, {}, {}
+    for target in TARGETS:
+        try:
+            cp = open_checkpoint(out, target)
+            # Treaty score already runs counts(), including raw and run-error validation.
+            if target != 'trty':
+                cp.counts()
+            scores[target] = score(cp, target)
+            sources[target] = ('캐시' if cp.catalog_path.exists() or (cp.out / 'raw').is_dir()
+                               else '없음(처음)')
+        except OSError:
+            raise
+        except Exception as exc:
+            broken[target] = collect_failure_reason(exc)
+    return scores, sources, broken
+
+
+def raw_document_count(out, target):
+    raw = out / target / 'raw'
+    if target == 'trty':
+        # The Release's received count is per treaty, even when both languages were saved.
+        return len({path.parent for path in raw.glob('*/*.json') if path.is_file()})
+    return sum(path.is_file() for path in raw.glob('*.json'))
+
+
+def plan_discards(out, manifest, targets, broken):
+    sha = os.environ.get('GITHUB_SHA', '')
+    path = out / DISCARD_FILE
+    records = strict_json(path.read_bytes()) if path.exists() else {}
+    if (not GIT_SHA.fullmatch(sha) or not isinstance(records, dict)
+            or any(target not in TARGETS or not isinstance(row, dict)
+                   or row.keys() != {'sha', 'count'} or not isinstance(row['sha'], str)
+                   or not GIT_SHA.fullmatch(row['sha']) or type(row['count']) is not int
+                   or row['count'] < 0 for target, row in records.items())):
+        raise ValueError('RESUME_SOURCE_INVALID')
+    for target in broken:
+        if (target not in targets or manifest['targets'][target]['halted']
+                or records.get(target, {}).get('sha') == sha):
+            raise ValueError('RESUME_SOURCE_INVALID')
+        count = raw_document_count(out, target)
+        if count - manifest['targets'][target]['received'] > MAX_DISCARD_PROGRESS:
+            raise ValueError('RESUME_SOURCE_INVALID')
+        records[target] = {'sha': sha, 'count': count}
+    return records
+
+
+def install_checkpoints(out, stage, replacements, records):
+    if not replacements:
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    # Keep the originals on the same filesystem until all renames and the
+    # discard receipt have succeeded. A failed write can roll back the batch.
+    with ExitStack() as rollback:
+        for target in replacements:
+            current = out / target
+            incoming = stage / target
+            incoming.mkdir(exist_ok=True)
+            if current.exists() or current.is_symlink():
+                backup = stage / f'{target}.backup'
+                current.replace(backup)
+                rollback.callback(backup.replace, current)
+            incoming.replace(current)
+            rollback.callback(current.replace, incoming)
+        if records:
+            save(out / DISCARD_FILE, records)
+        rollback.pop_all()
+
+
+def report_discards(broken, records):
+    if not broken:
+        return
+    write_outputs(discarded='true')
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    for target, reason in broken.items():
+        line = f"EXTRA_LOCAL_CHECKPOINT_DISCARDED {target} {reason} {records[target]['count']}"
+        print(line, flush=True)
+        if summary:
+            with open(summary, 'a', encoding='utf-8') as stream:
+                stream.write(f'\n- {line}\n')
+
+
 def restore(out, source, tag, verify, summaries):
-    local = {t: open_checkpoint(out, t) for t in TARGETS}
-    sources = {t: '캐시' if cp.catalog_path.exists() or (cp.out / 'raw').is_dir() else '없음(처음)'
-               for t, cp in local.items()}
+    local_scores, sources, broken = local_progress(out)
     if source is None:
+        if broken:
+            raise ValueError('RESUME_SOURCE_INVALID')
         return sources
     manifest = verify(source)  # Verify every advertised SHA and asset before changing a checkpoint.
     modern = 'resume' in manifest
@@ -198,15 +325,15 @@ def restore(out, source, tag, verify, summaries):
                 if staged[target] != expected:
                     raise ValueError('EXTRA_RESUME_STATE_INVALID')
 
-        for target in targets:
-            cp = open_checkpoint(stage, target)
-            if score(cp, target) <= score(local[target], target):
-                continue
-            out.mkdir(parents=True, exist_ok=True)
-            # The stage is on the same filesystem. Preserve other targets and the shared ledger.
-            if local[target].out.exists():
-                rmtree(local[target].out)
-            cp.out.replace(local[target].out)
+        records = plan_discards(out, manifest, targets, broken) if broken else {}
+        if broken:
+            replacements = list(broken)
+        else:
+            replacements = [target for target in targets
+                            if score(open_checkpoint(stage, target), target) > local_scores[target]]
+        install_checkpoints(out, stage, replacements, records)
+        report_discards(broken, records)
+        for target in replacements:
             sources[target] = f'Release {tag}'
 
     if modern:
