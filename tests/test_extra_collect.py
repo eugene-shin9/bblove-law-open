@@ -22,7 +22,7 @@ from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_DIAGNOSTIC_DEFAULTS,
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
 from collect_extra import main, next_work_day, package, report, summaries, verify
-from extra_release_resume import restore
+from extra_release_resume import DISCARD_FILE, restore
 
 
 CREDENTIAL = 'fake-offline-law-credential'
@@ -313,6 +313,193 @@ class Extra(unittest.TestCase):
         resumed = Checkpoint(self.out, 'expc')
         resumed.fetch_details(law.Client(CREDENTIAL, transport=Transport([])))
         self.assertEqual((resumed.counts()['received'], resumed.counts()['detail_date_missing']), (1, 1))
+
+    def test_interrupted_undated_detail_recovers_in_all_four_retry_outcomes(self):
+        target, sid = 'expc', '01'
+        schema = SCHEMAS[target]
+        undated = detail(target, sid)
+        del undated[schema.detail_root][schema.detail_date]
+        cases = (
+            ('failed', detail(target, sid, **{schema.title: ''}), (0, 1, 0, 0)),
+            ('excluded', detail(target, sid, extras='user@example.invalid'), (0, 0, 1, 0)),
+            ('dated', detail(target, sid), (1, 0, 0, 0)),
+            ('undated', undated, (1, 0, 0, 1)),
+        )
+        for name, doc, expected in cases:
+            with self.subTest(case=name):
+                out = self.root / name
+                cp = Checkpoint(out, target)
+                cp.fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing(target, [sid])])))
+                with patch('bblove_extra_collect.write_raw', side_effect=OSError('fixture')):
+                    with self.assertRaises(OSError):
+                        cp.fetch_details(law.Client(CREDENTIAL, transport=Transport([undated])))
+                self.assertEqual(Checkpoint(out, target).pending_detail, sid)
+                if name == 'dated':
+                    with patch('bblove_extra_collect.write_raw', side_effect=OSError('fixture')):
+                        with self.assertRaises(OSError):
+                            Checkpoint(out, target).fetch_details(
+                                law.Client(CREDENTIAL, transport=Transport([doc])))
+                    self.assertIsNone(Checkpoint(out, target).pending_detail)
+                Checkpoint(out, target).fetch_details(law.Client(CREDENTIAL, transport=Transport([doc])))
+                cp = Checkpoint(out, target)
+                self.assertIsNone(cp.pending_detail)
+                self.assertNotIn('pending_detail_date_missing', json.loads(cp.catalog_path.read_bytes()))
+                row = cp.counts()
+                fields = ('received', 'failed', 'excluded', 'detail_date_missing')
+                self.assertEqual(tuple(row[key] for key in fields), expected)
+                self.assertEqual(row['remaining'], 0)
+                with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(self.root / 'summary')}):
+                    report(out)
+                manifest = package(out, self.root / f'release-{name}', self.root / f'scan-{name}')
+                self.assertEqual(tuple(manifest['targets'][target][key] for key in fields), expected)
+
+    def test_pending_outcome_is_loadable_if_clearing_the_marker_was_interrupted(self):
+        cp = Checkpoint(self.out, 'detc')
+        cp.fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('detc', ['01'])])))
+        cp.save_catalog(pending_detail_date_missing='01')
+        with patch.object(cp, 'save_catalog', side_effect=OSError('fixture')):
+            with self.assertRaises(OSError):
+                cp.record('01', 'FAILED')
+        recovered = Checkpoint(self.out, 'detc')
+        self.assertIsNone(recovered.pending_detail)
+        self.assertEqual(recovered.counts()['failed'], 1)
+        self.assertEqual(recovered.counts()['detail_date_missing'], 0)
+
+    def test_old_release_with_stale_pending_marker_and_dated_raw_restores_unchanged(self):
+        cp = Checkpoint(self.out, 'detc')
+        cp.fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('detc', ['01'])])))
+        cp.save_catalog(pending_detail_date_missing='01')
+        law.write_raw(cp.raw_path('01'), raw_bytes(detail('detc', '01')))
+        dest = self.root / 'old-stale-marker'
+        row = package(self.out, dest, self.root / 'scan')['targets']['detc']
+        self.assertEqual(row['detail_date_missing'], 1)
+        recovered = self.root / 'recovered'
+        restore(recovered, dest, 'fixture', verify, summaries)
+        self.assertEqual(summaries(recovered), summaries(self.out))
+        self.assertEqual(Checkpoint(recovered, 'detc').read('01')[1]['date'], '2026-01-01')
+
+    def make_discard_release(self):
+        self.run_collect([listing('expc', ['01']), detail('expc', '01'),
+                          listing('detc', ['02']), detail('detc', '02')])
+        dest = self.root / 'release'
+        package(self.out, dest, self.root / 'scan')
+        return dest
+
+    def test_resume_recovers_only_the_bad_target_from_validated_release(self):
+        dest = self.make_discard_release()
+        baseline = self.root / 'clean-restore'
+        restore(baseline, dest, 'fixture', verify, summaries)
+        cases = (
+            (b'{"total": 1, "page": 1, "ids": {"01": null}}', 'EXTRA_CHECKPOINT_INVALID'),
+            (b'{"total": 1, "page": 2, "ids": {"01": null}, "pending_detail_date_missing": "02"}',
+             'EXTRA_CHECKPOINT_INVALID'),
+            (b'{"total": 1, "page": 2}', 'LOOKUP_ERROR'),
+            (b'{"total": ', 'JSON_INVALID'),
+        )
+        for index, (data, reason) in enumerate(cases):
+            with self.subTest(reason=reason, case=index):
+                local = self.root / f'bad-{index}'
+                catalog = local / 'expc/catalog.json'
+                law.write_raw(catalog, data)
+                law.write_raw(local / 'expc/raw/09.json', b'{}')
+                # The other cache has less progress than the Release. Keep it too.
+                other = local / 'detc/catalog.json'
+                law.save(other, {'total': 0, 'page': 1, 'ids': {}})
+                ledger = local / 'daily-calls-extra.json'
+                law.write_raw(ledger, b'{"fixture":1}')
+                kept = {path: path.read_bytes() for path in (other, ledger)}
+                summary = local / 'summary'
+                outputs = local / 'outputs'
+                sha = 'a' * 40
+                response = 'extra-20261206-r1-a1-partial\t2026-12-06T00:00:00+00:00'
+                def gh(args):
+                    if args[0] == 'api':
+                        return response
+                    stage = Path(args[args.index('--dir') + 1])
+                    for asset in dest.iterdir():
+                        law.write_raw(stage / asset.name, asset.read_bytes())
+                log = io.StringIO()
+                with patch.dict(os.environ, {'GITHUB_SHA': sha, 'GITHUB_REPOSITORY': 'fixture/offline',
+                                            'GITHUB_STEP_SUMMARY': str(summary), 'GITHUB_OUTPUT': str(outputs)}), patch(
+                        'extra_release_resume.gh', side_effect=gh), redirect_stdout(log):
+                    self.assertEqual(main(['resume', '--out', str(local)]), 0)
+                line = f'EXTRA_LOCAL_CHECKPOINT_DISCARDED expc {reason} 1'
+                self.assertEqual(log.getvalue().splitlines(), [line])
+                self.assertIn(line, summary.read_text())
+                self.assertEqual(outputs.read_text(), 'discarded=true\n')
+                self.assertEqual(summaries(local)['expc'], summaries(baseline)['expc'])
+                self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+                self.assertFalse((local / 'expc/raw/09.json').exists())
+                self.assertEqual(json.loads((local / DISCARD_FILE).read_bytes()),
+                                 {'expc': {'sha': sha, 'count': 1}})
+
+    def test_resume_refuses_unsafe_discards_and_retries_after_code_change(self):
+        dest = self.make_discard_release()
+        bad = b'{"total":'
+        local = self.root / 'local'
+        catalog = local / 'expc/catalog.json'
+        receipt = local / DISCARD_FILE
+        sha = 'a' * 40
+        law.write_raw(catalog, bad)
+        law.save(receipt, {'expc': {'sha': sha, 'count': 0}})
+        with patch.dict(os.environ, {'GITHUB_SHA': sha}):
+            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                restore(local, dest, 'fixture', verify, summaries)
+        self.assertEqual(catalog.read_bytes(), bad)
+        with patch.dict(os.environ, {'GITHUB_SHA': 'b' * 40}):
+            for source, check in ((None, verify), (dest, lambda _: verify(self.root / 'missing'))):
+                with self.subTest(source=source), self.assertRaises((OSError, ValueError)):
+                    restore(local, source, 'fixture', check, summaries)
+                self.assertEqual(catalog.read_bytes(), bad)
+            original = dest / 'manifest.json'
+            manifest = json.loads(original.read_bytes())
+            manifest['targets']['detc']['list_date_invalid'] += 1
+            law.save(original, manifest)
+            with self.assertRaisesRegex(ValueError, '^EXTRA_RESUME_STATE_INVALID$'):
+                restore(local, dest, 'fixture', verify, summaries)
+            self.assertEqual(catalog.read_bytes(), bad)
+            manifest['targets']['detc']['list_date_invalid'] -= 1
+            law.save(original, manifest)
+            with patch('extra_release_resume.open_checkpoint', side_effect=OSError('fixture')):
+                with self.assertRaises(OSError):
+                    restore(local, dest, 'fixture', verify, summaries)
+            raw = local / 'expc/raw'
+            raw.mkdir()
+            for index in range(3002):
+                (raw / f'{index}.json').touch()
+            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                restore(local, dest, 'fixture', verify, summaries)
+            self.assertEqual(catalog.read_bytes(), bad)
+            self.assertEqual(len(list(raw.iterdir())), 3002)
+            self.assertEqual(json.loads(receipt.read_bytes()), {'expc': {'sha': sha, 'count': 0}})
+            (raw / '0.json').unlink()
+            with patch('extra_release_resume.save', side_effect=OSError('fixture')):
+                with self.assertRaises(OSError):
+                    restore(local, dest, 'fixture', verify, summaries)
+            self.assertEqual(catalog.read_bytes(), bad)
+            self.assertEqual(len(list(raw.iterdir())), 3001)
+            with redirect_stdout(io.StringIO()):
+                restore(local, dest, 'fixture', verify, summaries)
+            self.assertEqual(summaries(local)['expc']['received'], 1)
+            self.assertEqual(json.loads(receipt.read_bytes()), {'expc': {'sha': 'b' * 40, 'count': 3001}})
+
+    def test_resume_cannot_discard_targets_missing_from_release_or_halted(self):
+        self.run_collect([listing('expc', ['01']), detail('expc', '01', extras='user@example.invalid'),
+                          listing('detc', [])])
+        dest = self.root / 'release'
+        manifest = package(self.out, dest, self.root / 'scan')
+        self.assertTrue(manifest['targets']['expc']['halted'])
+        for target in ('expc', 'trty'):
+            with self.subTest(target=target):
+                self.assertNotIn(target, manifest['resume']['targets'])
+                local = self.root / f'local-{target}'
+                catalog = local / target / 'catalog.json'
+                law.write_raw(catalog, b'[')
+                with patch.dict(os.environ, {'GITHUB_SHA': 'c' * 40}):
+                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                        restore(local, dest, 'fixture', verify, summaries)
+                self.assertEqual(catalog.read_bytes(), b'[')
+                self.assertFalse((local / DISCARD_FILE).exists())
 
     def test_restore_release_without_diagnostics_in_manifest_or_checkpoint(self):
         for target in SCHEMAS:
