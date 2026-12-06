@@ -1,5 +1,7 @@
 """Check KST scheduling and duplicate wakes without a live collector or GitHub API."""
+from contextlib import redirect_stdout
 from datetime import date, datetime, timedelta
+import io
 import json
 import os
 from pathlib import Path
@@ -82,9 +84,73 @@ class ScheduleTests(unittest.TestCase):
                                              ledger=ledger), '오늘 요지·위원회·전문 수집 완료')
         tomorrow = MONDAY + timedelta(days=1)
         state = {'next_work_day': tomorrow.isoformat()}
-        self.assertIn('남은 문서 0', schedule.skip_reason('extra', MONDAY, receipt=state, ledger=ledger))
+        self.assertIn('오늘 요청할 문서 0', schedule.skip_reason('extra', MONDAY, receipt=state, ledger=ledger))
         self.assertIsNone(schedule.skip_reason('extra', tomorrow, receipt=state, ledger=ledger))
         self.assertEqual(ledger.call_count, 2)
+
+    def test_bad_receipts_have_the_same_decision_as_absent_receipts(self):
+        cases = {'extra': [b'{"next_work_day":', b'{"next_work_day":null}', b'{"next_work_day":20261201}'],
+                 'prec': [b'[]', b'{"complete_on":"2026-11-31"}'],
+                 'law': [b'{"started_on":"20261130"}', b'{"publish_on_cap":"true"}']}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt, output, summary = (root / name for name in ('receipt', 'output', 'summary'))
+            with patch.object(schedule, 'RECEIPT', receipt), patch.object(
+                    schedule, 'now', return_value=datetime(2026, 11, 30, tzinfo=law.KST)), patch.dict(
+                    os.environ, {'GITHUB_OUTPUT': str(output), 'GITHUB_STEP_SUMMARY': str(summary),
+                                 'GITHUB_REPOSITORY': 'fixture/repo', 'GITHUB_SHA': 'fixture-sha',
+                                 'GH_TOKEN': 'fixture-token'}, clear=True), patch.object(
+                    law.GitHubDailyCalls, 'lookup_state', return_value=(None, 0, False, MONDAY)), patch.object(
+                    schedule.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '[]', '')):
+                for collector, values in cases.items():
+                    with patch.object(sys, 'argv', ['collection_schedule.py', 'check', collector]):
+                        receipt.unlink(missing_ok=True)
+                        output.write_text('')
+                        self.assertEqual(schedule.main(), 0)
+                        expected = output.read_text()
+                        self.assertIn('run=true', expected)
+                        for raw in values:
+                            with self.subTest(collector=collector, raw=raw):
+                                receipt.write_bytes(raw)
+                                output.write_text('')
+                                summary.write_text('')
+                                log = io.StringIO()
+                                with redirect_stdout(log):
+                                    self.assertEqual(schedule.main(), 0)
+                                self.assertEqual(output.read_text(), expected)
+                                self.assertEqual(log.getvalue().splitlines(), ['COLLECTION_SCHEDULE_RECEIPT_IGNORED'])
+                                self.assertEqual(summary.read_text().strip(), '- COLLECTION_SCHEDULE_RECEIPT_IGNORED')
+
+    def test_broken_precedent_progress_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / 'receipt'
+            receipt.write_bytes(b'{"progress_on":')
+            output = io.StringIO()
+            with patch.object(schedule, 'RECEIPT', receipt), patch.dict(os.environ, {}, clear=True), \
+                    redirect_stdout(output):
+                self.assertEqual(schedule.precedent_progress(MONDAY), {})
+            self.assertEqual(output.getvalue().splitlines(), ['COLLECTION_SCHEDULE_RECEIPT_IGNORED'])
+
+    def test_invalid_receipt_does_not_mask_ledger_or_call_limit_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / 'receipt'
+            output = Path(directory) / 'output'
+            receipt.write_bytes(b'{')
+            with patch.object(schedule, 'RECEIPT', receipt), patch.object(
+                    schedule, 'now', return_value=datetime(2026, 11, 30, tzinfo=law.KST)), patch.dict(
+                    os.environ, {'GITHUB_OUTPUT': str(output), 'GITHUB_REPOSITORY': 'fixture/repo',
+                                 'GITHUB_SHA': 'fixture-sha', 'GH_TOKEN': 'fixture-token'}, clear=True), patch.object(
+                    sys, 'argv', ['collection_schedule.py', 'check', 'extra']), patch.object(
+                    law.GitHubDailyCalls, 'lookup_state', side_effect=law.DailyLedgerError('fixture')):
+                for settings in ({}, {'EXTRA_DAILY_CALLS': 'invalid'}):
+                    with self.subTest(settings=settings), patch.dict(os.environ, settings), \
+                            redirect_stdout(io.StringIO()) as log:
+                        self.assertEqual(schedule.main(), 1)
+                        self.assertEqual(log.getvalue().splitlines(), [
+                            'COLLECTION_SCHEDULE_RECEIPT_IGNORED',
+                            '::error::COLLECTION_SCHEDULE_STATE_UNAVAILABLE',
+                        ])
+                        self.assertFalse(output.exists())
 
     def test_committee_publication_failure_keeps_progress_for_next_wake(self):
         wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')
