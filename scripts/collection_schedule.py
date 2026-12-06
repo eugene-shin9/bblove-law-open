@@ -69,7 +69,7 @@ def skip_reason(collector, day, *, receipt=None, force=False,
         if collector == 'prec' and receipt.get('complete_on') == day.isoformat():
             return '오늘 요지·위원회·전문 수집 완료'
         if collector == 'extra' and day < date.fromisoformat(receipt.get('next_work_day', day.isoformat())):
-            return '남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음'
+            return '오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음'
         if collector in WEEKLY and released(collector, day):
             return '이번 KST 주에 게시된 수집본 있음'
     if collector in CEILINGS:
@@ -97,8 +97,32 @@ def weekly_checkpoint_complete(collector, day):
             same_week(day, date.fromisoformat(manifest['date'])))
 
 
+def read_receipt():
+    try:
+        receipt = strict_json(RECEIPT.read_bytes())
+        if not isinstance(receipt, dict):
+            raise ValueError('COLLECTION_SCHEDULE_RECEIPT_IGNORED')
+        for key in ('next_work_day', 'started_on', 'complete_on'):
+            if key in receipt:
+                value = receipt[key]
+                if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+                    raise ValueError('COLLECTION_SCHEDULE_RECEIPT_IGNORED')
+        if 'publish_on_cap' in receipt and type(receipt['publish_on_cap']) is not bool:
+            raise ValueError('COLLECTION_SCHEDULE_RECEIPT_IGNORED')
+        return receipt
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
+        message = 'COLLECTION_SCHEDULE_RECEIPT_IGNORED'
+        print(message)
+        if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(summary, 'a', encoding='utf-8') as stream:
+                stream.write(f'\n- {message}\n')
+        return {}
+
+
 def precedent_progress(day):
-    receipt = strict_json(RECEIPT.read_bytes()) if RECEIPT.is_file() else {}
+    receipt = read_receipt()
     if receipt.get('progress_on') != day.isoformat() or os.environ.get('FORCE') == 'true':
         return {}
     progress = {}
@@ -182,7 +206,7 @@ def main():
             write_receipt(args.collector, date.fromisoformat(os.environ['COLLECT_KST_DAY']))
             return 0
         day = now().date()
-        receipt = strict_json(RECEIPT.read_bytes()) if RECEIPT.exists() else None
+        receipt = read_receipt()
         reason = skip_reason(args.collector, day, receipt=receipt, force=os.environ.get('FORCE') == 'true')
         write_outputs(run=str(reason is None).lower(), day=day.isoformat())
         if reason:

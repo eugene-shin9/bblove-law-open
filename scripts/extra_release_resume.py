@@ -1,7 +1,7 @@
 """Publish and restore the checkpoint state that is absent from the public data ZIPs."""
 from contextlib import ExitStack
 from datetime import datetime
-from json import JSONDecodeError
+from json import JSONDecodeError, dumps
 import os
 from pathlib import Path
 import re
@@ -9,7 +9,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
-from bblove_extra_collect import EXTRA_DIAGNOSTIC_DEFAULTS, SCHEMAS, TARGETS, open_checkpoint
+from bblove_extra_collect import (DETAIL_STATE_FILE, EXTRA_DIAGNOSTIC_DEFAULTS, LEGACY_FAILURE_REASON,
+                                 SCHEMAS, TARGETS, open_checkpoint)
 from bblove_law_all import save, write_outputs, write_raw
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import MAX_BYTES
@@ -19,8 +20,9 @@ from bblove_treaty_collect import legacy_multilateral_failure
 TAG = re.compile(r'extra-[0-9]{8}-r[0-9]+-a[0-9]+(?:-partial)?')
 EXTRA_RAW = re.compile(r'raw/([0-9]{1,12})\.json')
 TREATY_RAW = re.compile(r'raw/([0-9]{1,12})/(ko|en)\.json')
-STATE_FILES = ('catalog.json', 'outcomes.json')
-TREATY_STATE_FILES = (*STATE_FILES, 'run-error.json')
+COMMON_STATE_FILES = ('catalog.json', 'outcomes.json')
+STATE_FILES = (*COMMON_STATE_FILES, DETAIL_STATE_FILE)
+TREATY_STATE_FILES = (*COMMON_STATE_FILES, 'run-error.json')
 
 
 DISCARD_FILE = 'local-checkpoint-discards.json'
@@ -40,6 +42,7 @@ COLLECT_ERROR_CODES = frozenset({
     'EXTRA_CATALOG_TOTAL_MISMATCH', 'EXTRA_CHECKPOINT_INVALID',
     'EXTRA_CHECKPOINT_OUTCOMES_INVALID', 'EXTRA_CHECKPOINT_RAW_INVALID',
     'EXTRA_CHECKPOINT_PRIVACY', 'RESUME_SOURCE_INVALID', 'REQUEST_FAILED_AFTER_RETRIES',
+    'EXTRA_DETAIL_OUTAGE',
     'TREATY_CHECKPOINT_RESTART_INVALID', 'TREATY_CHECKPOINT_TOTAL_INVALID',
     'TREATY_CHECKPOINT_ROW_INVALID', 'TREATY_CHECKPOINT_REFRESH_INVALID',
     'TREATY_CHECKPOINT_LIST_INVALID', 'TREATY_CHECKPOINT_RETRY_INVALID',
@@ -99,7 +102,12 @@ def write_resume_bundle(checkpoints, path):
                 if target not in targets:
                     targets.append(target)
                 for item in state:
-                    bundle.write(item, f'{target}/{item.name}')
+                    name = f'{target}/{item.name}'
+                    if item.name == DETAIL_STATE_FILE:
+                        # Omit stale retries and orphan reasons left by interrupted writes.
+                        bundle.writestr(name, dumps(cp.detail_state(), ensure_ascii=False).encode('utf-8'))
+                    else:
+                        bundle.write(item, name)
     return targets
 
 
@@ -322,6 +330,9 @@ def restore(out, source, tag, verify, summaries):
                 if target in SCHEMAS:
                     for key, default in EXTRA_DIAGNOSTIC_DEFAULTS.items():
                         expected.setdefault(key, default)
+                    expected.setdefault('retry_pending', 0)
+                    failed = expected['failed']
+                    expected.setdefault('failed_reasons', {LEGACY_FAILURE_REASON: failed} if failed else {})
                 if staged[target] != expected:
                     raise ValueError('EXTRA_RESUME_STATE_INVALID')
 
