@@ -16,11 +16,13 @@ sys.path[:0] = [str(ROOT / part) for part in ('src', 'scripts')]
 
 import bblove_law_all as law
 from bblove_admrul import admrul_daily_ceiling
-from bblove_extra_collect import (COLLECTION_SECONDS, REQUEST_INTERVAL_SECONDS, Checkpoint,
-                                 ExtraClient, SCHEMAS, collect, extra_daily_ceiling)
+from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_DIAGNOSTIC_DEFAULTS,
+                                 REQUEST_INTERVAL_SECONDS, Checkpoint, ExtraClient, SCHEMAS,
+                                 collect, extra_daily_ceiling)
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
-from collect_extra import main, package, summaries, verify
+from collect_extra import main, next_work_day, package, report, summaries, verify
+from extra_release_resume import restore
 
 
 CREDENTIAL = 'fake-offline-law-credential'
@@ -50,11 +52,14 @@ class Transport:
     def __init__(self, answers):
         self.answers = iter(answers)
         self.calls = []
+        self.list_pages = []
 
     def __call__(self, request, timeout):
         url = urlsplit(request.full_url)
         params = parse_qs(url.query)
         self.calls.append((url.path.split('/')[-1], params['target'][0], params.get('ID', [None])[0]))
+        if 'page' in params:
+            self.list_pages.append(int(params['page'][0]))
         answer = next(self.answers)
         response = io.BytesIO(raw_bytes(answer))
         response.status = 200
@@ -196,6 +201,139 @@ class Extra(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'EXTRA_CATALOG_TOTAL_MISMATCH'):
                 self.run_collect([listing('expc', ['01'], 2), listing('expc', ['01'], 2)])
             self.assertFalse(Checkpoint(self.out, 'expc').catalog_path.exists())
+
+    def test_bad_list_rows_keep_ids_and_page_progress_across_restart(self):
+        schema = SCHEMAS['detc']
+        first = listing('detc', ['01', '02', '03', '04'], total=8)
+        rows = first[schema.list_root][schema.rows]
+        rows[0][schema.list_date] = ''
+        del rows[1][schema.list_date]
+        rows[2][schema.list_date] = 20260101
+        rows[3][schema.serial] = 'bad-id'
+        second = listing('detc', ['05', '06', '07', '08'], total=8)
+        rows = second[schema.list_root][schema.rows]
+        for row, value in zip(rows, ('20260231', '9999-99-99', '9999. 9. 9.')):
+            row[schema.list_date] = value
+        rows[3][schema.title] = ''
+        transport = Transport([first, {schema.list_root: {'totalCnt': 8, schema.rows: 0}}])
+        with patch('bblove_extra_collect.PAGE_SIZE', 4):
+            with self.assertRaisesRegex(ValueError, 'EXTRA_LIST_ROWS_INVALID'):
+                Checkpoint(self.out, 'detc').fetch_catalog(law.Client(CREDENTIAL, transport=transport))
+            self.assertEqual(transport.list_pages, [1, 2])
+            checkpoint = Checkpoint(self.out, 'detc')
+            self.assertEqual(checkpoint.page, 2)
+            self.assertEqual(checkpoint.ids, {'01': None, '02': None, '03': None})
+            self.assertEqual(checkpoint.counts()['list_date_invalid'], 3)
+
+            order = ('08', '07', '06', '05', '03', '02', '01')
+            resumed = Transport([second, *(detail('detc', sid) for sid in order)])
+            with patch('bblove_extra_collect.TARGETS', ('detc',)):
+                self.assertEqual(collect(law.Client(CREDENTIAL, transport=resumed), self.out), 'DETAILS_ATTEMPTED')
+            self.assertEqual(resumed.list_pages, [2])
+            self.assertEqual([sid for _, _, sid in resumed.calls[1:]], list(order))
+            checkpoint = Checkpoint(self.out, 'detc')
+            self.assertTrue(checkpoint.listed)
+            self.assertEqual(checkpoint.ids, {
+                '01': None, '02': None, '03': None, '05': None, '06': None, '07': None, '08': '2026-01-08'
+            })
+            counts = checkpoint.counts()
+            self.assertEqual((counts['list_row_invalid'], counts['list_serial_invalid']), (1, 1))
+            self.assertEqual((counts['received'], counts['remaining']), (7, 1))
+            self.assertEqual(counts['list_date_shapes'], {
+                '(빈 값)': 1, '(없음)': 1, '(숫자형)': 1, '99999999': 1, '9999-99-99': 1, '9999._9._9.': 1
+            })
+            self.assertEqual(counts['list_date_invalid'], sum(counts['list_date_shapes'].values()))
+            Checkpoint(self.out, 'expc').fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('expc', [])])))
+            today = date(2026, 12, 6)
+            with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=today + timedelta(days=1)):
+                self.assertGreater(next_work_day(self.out, today), today)
+
+    def test_date_shape_logging_masks_truncates_and_counts_overflow(self):
+        schema = SCHEMAS['expc']
+        doc = listing('expc', [str(n) for n in range(1, 24)])
+        rows = doc[schema.list_root][schema.rows]
+        rows[0][schema.list_date] = '한글 Source42! ' * 4
+        for index, row in enumerate(rows[1:]):
+            row[schema.list_date] = ''.join('.' if index & (1 << bit) else '-' for bit in range(5))
+        Checkpoint(self.out, 'expc').fetch_catalog(law.Client(CREDENTIAL, transport=Transport([doc])))
+        output = io.StringIO()
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(self.root / 'summary')}), redirect_stdout(output):
+            report(self.out)
+        line, = output.getvalue().splitlines()
+        prefix, _, payload = line.partition(' ')
+        self.assertEqual(prefix, 'EXTRA_LIST_DATE_SHAPES')
+        shapes = json.loads(payload)['expc']
+        self.assertEqual(len(shapes), 21)
+        self.assertEqual(shapes['가가_aaaaaa99!_가가_aaaa'], 1)
+        self.assertEqual(shapes['(그 밖)'], 3)
+        self.assertEqual(sum(shapes.values()), 23)
+        self.assertNotIn('Source', line)
+        self.assertNotIn('한글', line)
+
+    def test_missing_detail_date_round_trips_with_normal_records_unchanged(self):
+        valid = detail('expc', '01', 해석일자='2026.01.01')
+        invalid = detail('expc', '02', 해석일자='20260231')
+        rejected = detail('expc', '03', 해석일자=None, 안건명='')
+        self.run_collect([listing('expc', ['01', '02', '03']), rejected, invalid, valid, listing('detc', [])])
+        checkpoint = Checkpoint(self.out, 'expc')
+        self.assertEqual(checkpoint.errors, {'03': 'FAILED'})
+        self.assertEqual(json.loads(checkpoint.catalog_path.read_bytes())['detail_date_missing'], 1)
+        dest = self.root / 'release'
+        row = package(self.out, dest, self.root / 'scan')['targets']['expc']
+        self.assertEqual((row['received'], row['failed'], row['detail_date_missing']), (2, 1, 1))
+        with zipfile.ZipFile(dest / 'expc.zip') as bundle:
+            self.assertEqual(bundle.read('raw/01.json'), raw_bytes(valid))
+            self.assertEqual(bundle.read('raw/02.json'), raw_bytes(invalid))
+            normal_line, missing_line = bundle.read('records.jsonl').splitlines()
+            self.assertEqual(normal_line, ('{"body":{"이유":"본문","질의요지":"본문","회답":"본문"},'
+                                           '"date":"2026-01-01","id":"01","number":"가-01",'
+                                           '"target":"expc","title":"시험 제목"}').encode())
+            self.assertIsNone(json.loads(missing_line)['date'])
+        restored = self.root / 'restored'
+        restore(restored, dest, 'fixture', verify, summaries)
+        self.assertEqual(summaries(restored), summaries(self.out))
+        self.assertEqual(Checkpoint(restored, 'expc').read('02'), (raw_bytes(invalid), json.loads(missing_line)))
+
+    def test_detail_date_count_recovers_if_interrupted_after_raw_write(self):
+        schema = SCHEMAS['expc']
+        doc = detail('expc', '01')
+        del doc[schema.detail_root][schema.detail_date]
+        checkpoint = Checkpoint(self.out, 'expc')
+        client = law.Client(CREDENTIAL, transport=Transport([listing('expc', ['01']), doc]))
+        checkpoint.fetch_catalog(client)
+        save_catalog = checkpoint.save_catalog
+        def interrupt_final_save(**pending):
+            if not pending:
+                raise OSError('fixture')
+            save_catalog(**pending)
+
+        with patch.object(checkpoint, 'save_catalog', side_effect=interrupt_final_save):
+            with self.assertRaises(OSError):
+                checkpoint.fetch_details(client)
+        resumed = Checkpoint(self.out, 'expc')
+        resumed.fetch_details(law.Client(CREDENTIAL, transport=Transport([])))
+        self.assertEqual((resumed.counts()['received'], resumed.counts()['detail_date_missing']), (1, 1))
+
+    def test_restore_release_without_diagnostics_in_manifest_or_checkpoint(self):
+        for target in SCHEMAS:
+            cp = Checkpoint(self.out, target)
+            law.save(cp.catalog_path, {'total': 1, 'page': 2, 'ids': {'01': '2026-01-01'}})
+            law.write_raw(cp.raw_path('01'), raw_bytes(detail(target, '01')))
+
+        def old_summaries(out):
+            return {target: {key: value for key, value in row.items() if key not in EXTRA_DIAGNOSTIC_DEFAULTS}
+                    for target, row in summaries(out).items()}
+
+        dest = self.root / 'old-release'
+        with patch('collect_extra.summaries', side_effect=old_summaries):
+            package(self.out, dest, self.root / 'scan')
+        restored = self.root / 'restored'
+        sources = restore(restored, dest, 'fixture', verify, summaries)
+        for target in SCHEMAS:
+            self.assertEqual(sources[target], 'Release fixture')
+            row = summaries(restored)[target]
+            self.assertEqual(row['received'], 1)
+            self.assertEqual({key: row[key] for key in EXTRA_DIAGNOSTIC_DEFAULTS}, EXTRA_DIAGNOSTIC_DEFAULTS)
 
     def test_non_json_and_missing_keys_are_failed_without_files(self):
         bad = detail('expc', '02')

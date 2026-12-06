@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
-from bblove_extra_collect import TARGETS, open_checkpoint
+from bblove_extra_collect import EXTRA_DIAGNOSTIC_DEFAULTS, SCHEMAS, TARGETS, open_checkpoint
 from bblove_law_all import save, write_raw
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import MAX_BYTES
@@ -158,7 +158,7 @@ def score(cp, target):
         # Within one generation, a privacy decision can remove previously saved originals.
         return (generation.get('day', ''), generation.get('restart', 0),
                 row['catalog_day'] or '', -retries_left, privacy_decisions, saved, processed, progress, retry_dates)
-    return len(seeded_paths(cp)), len(cp.errors), cp.listed, len(cp.ids)
+    return len(seeded_paths(cp)), len(cp.errors), cp.listed, cp.catalog_rows
 
 
 def restore(out, source, tag, verify, summaries):
@@ -192,6 +192,9 @@ def restore(out, source, tag, verify, summaries):
                 if target == 'trty':
                     expected.setdefault('unexpected_shapes', [])
                     expected.setdefault('en_failures', staged[target]['en_failures'])
+                if target in SCHEMAS:
+                    for key, default in EXTRA_DIAGNOSTIC_DEFAULTS.items():
+                        expected.setdefault(key, default)
                 if staged[target] != expected:
                     raise ValueError('EXTRA_RESUME_STATE_INVALID')
 
@@ -209,7 +212,7 @@ def restore(out, source, tag, verify, summaries):
     if modern:
         recorded = {t: {k: v for k, v in row.items() if k not in ('file', 'count', 'sha256')}
                     for t, row in manifest['targets'].items()}
-        # Old releases lack the new field. Keep their published marker only
+        # Old releases lack diagnostic fields. Keep their published marker only
         # when their manifest already contains the current diagnostics.
         if recorded == summaries(out):
             save(out / 'published.json', recorded)

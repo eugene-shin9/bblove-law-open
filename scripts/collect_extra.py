@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect, package and report the extra DRF catalogs."""
 import argparse
-from json import JSONDecodeError
+from json import JSONDecodeError, dumps
 from datetime import datetime
 import hashlib
 import os
@@ -194,7 +194,8 @@ def verify(dest):
 def next_work_day(out, day):
     for target in SCHEMAS:
         checkpoint = open_checkpoint(out, target)
-        if not checkpoint.listed or checkpoint.counts()['remaining']:
+        # The manifest still counts skipped serials as missing documents, but they cannot be requested.
+        if not checkpoint.listed or checkpoint.counts()['remaining'] > checkpoint.stats['list_serial_invalid']:
             return day
     return open_checkpoint(out, 'trty').next_work_day(day)
 
@@ -221,8 +222,11 @@ def run_collection(out, seconds, attempts):
 
 
 def report(out):
+    rows = summaries(out)
+    shapes = {target: rows[target]['list_date_shapes'] for target in SCHEMAS}
+    print('EXTRA_LIST_DATE_SHAPES ' + dumps(shapes, ensure_ascii=False, sort_keys=True))
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-        for target, row in summaries(out).items():
+        for target, row in rows.items():
             if error := row.get('error'):
                 stream.write(f'\n- trty 실패 · {error}\n')
             total = '확인 전' if row['total'] is None else row['total']
@@ -233,6 +237,9 @@ def report(out):
                 stream.write(' · 개인정보 관문 5% 초과로 게시 중단')
             stream.write('\n')
             if target != 'trty':
+                stream.write(f"  - 목록 날짜 오류 {row['list_date_invalid']} · 제목/번호 오류 "
+                             f"{row['list_row_invalid']} · 일련번호 오류 {row['list_serial_invalid']} · "
+                             f"받은 문서 날짜 없음 {row['detail_date_missing']}\n")
                 continue
             for query in row['search_totals']:
                 stream.write(f"  - 제목 검색 {query} · totalCnt {row['search_totals'][query]}\n")
@@ -277,7 +284,7 @@ def main(argv=None):
             if next_work_day(args.out, day) > day:
                 write_outputs(skip='true')
                 with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-                    stream.write('남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
+                    stream.write('요청 가능한 남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
         elif args.action == 'collect':
             run_collection(args.out, args.seconds, attempts)
         elif args.action == 'report':
