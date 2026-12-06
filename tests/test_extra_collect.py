@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import io
 import json
 import os
@@ -17,7 +17,8 @@ sys.path[:0] = [str(ROOT / part) for part in ('src', 'scripts')]
 import bblove_law_all as law
 from bblove_admrul import admrul_daily_ceiling
 from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_DIAGNOSTIC_DEFAULTS,
-                                 REQUEST_INTERVAL_SECONDS, Checkpoint, ExtraClient, SCHEMAS,
+                                 LEGACY_FAILURE_REASON, OUTAGE_DAYS_FILE, REQUEST_INTERVAL_SECONDS,
+                                 Checkpoint, DetailRun, ExtraClient, SCHEMAS,
                                  collect, extra_daily_ceiling)
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
@@ -26,6 +27,11 @@ from extra_release_resume import DISCARD_FILE, restore
 
 
 CREDENTIAL = 'fake-offline-law-credential'
+TODAY = date(2026, 12, 6)
+TOMORROW = TODAY + timedelta(days=1)
+MISSING_ROOT = 'EXTRA_OBJECT_MISSING'
+RETRIES_EXHAUSTED = 'REQUEST_FAILED_AFTER_RETRIES'
+HTML_ERRORS = [b'<html>Error</html>'] * 4
 
 
 def listing(target, ids, total=None):
@@ -77,13 +83,16 @@ class Extra(unittest.TestCase):
         delay.start()
         self.addCleanup(delay.stop)
 
-    def run_collect(self, answers, limit=1500):
+    def run_collect(self, answers, limit=1500, *, day=None, stopped=None):
         transport = Transport(answers)
         daily = law.DailyCalls(self.out, limit, filename='daily-calls-extra.json', ceiling=extra_daily_ceiling)
         client = law.Client(CREDENTIAL, daily=daily, transport=transport)
         client.interval = 0
-        with patch('bblove_extra_collect.TARGETS', tuple(SCHEMAS)):
-            return collect(client, self.out), transport.calls
+        clock = nullcontext()
+        if day is not None:
+            clock = patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST))
+        with clock, patch('bblove_extra_collect.TARGETS', tuple(SCHEMAS)):
+            return collect(client, self.out, day, stopped=stopped), transport.calls
 
     def test_collect_logs_catalog_failure_without_source_data(self):
         transport = Transport([listing('detc', ['01'], total=2)])
@@ -309,9 +318,9 @@ class Extra(unittest.TestCase):
 
         with patch.object(checkpoint, 'save_catalog', side_effect=interrupt_final_save):
             with self.assertRaises(OSError):
-                checkpoint.fetch_details(client)
+                checkpoint.fetch_details(client, TODAY, DetailRun())
         resumed = Checkpoint(self.out, 'expc')
-        resumed.fetch_details(law.Client(CREDENTIAL, transport=Transport([])))
+        resumed.fetch_details(law.Client(CREDENTIAL, transport=Transport([])), TODAY, DetailRun())
         self.assertEqual((resumed.counts()['received'], resumed.counts()['detail_date_missing']), (1, 1))
 
     def test_interrupted_undated_detail_recovers_in_all_four_retry_outcomes(self):
@@ -332,15 +341,15 @@ class Extra(unittest.TestCase):
                 cp.fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing(target, [sid])])))
                 with patch('bblove_extra_collect.write_raw', side_effect=OSError('fixture')):
                     with self.assertRaises(OSError):
-                        cp.fetch_details(law.Client(CREDENTIAL, transport=Transport([undated])))
+                        cp.fetch_details(law.Client(CREDENTIAL, transport=Transport([undated])), TODAY, DetailRun())
                 self.assertEqual(Checkpoint(out, target).pending_detail, sid)
                 if name == 'dated':
                     with patch('bblove_extra_collect.write_raw', side_effect=OSError('fixture')):
                         with self.assertRaises(OSError):
                             Checkpoint(out, target).fetch_details(
-                                law.Client(CREDENTIAL, transport=Transport([doc])))
+                                law.Client(CREDENTIAL, transport=Transport([doc])), TODAY, DetailRun())
                     self.assertIsNone(Checkpoint(out, target).pending_detail)
-                Checkpoint(out, target).fetch_details(law.Client(CREDENTIAL, transport=Transport([doc])))
+                Checkpoint(out, target).fetch_details(law.Client(CREDENTIAL, transport=Transport([doc])), TODAY, DetailRun())
                 cp = Checkpoint(out, target)
                 self.assertIsNone(cp.pending_detail)
                 self.assertNotIn('pending_detail_date_missing', json.loads(cp.catalog_path.read_bytes()))
@@ -506,9 +515,13 @@ class Extra(unittest.TestCase):
             cp = Checkpoint(self.out, target)
             law.save(cp.catalog_path, {'total': 1, 'page': 2, 'ids': {'01': '2026-01-01'}})
             law.write_raw(cp.raw_path('01'), raw_bytes(detail(target, '01')))
+        failed = Checkpoint(self.out, 'expc')
+        law.save(failed.catalog_path, {'total': 2, 'page': 2, 'ids': {'01': None, '02': None}})
+        law.save(failed.errors_path, {'02': 'FAILED'})
 
         def old_summaries(out):
-            return {target: {key: value for key, value in row.items() if key not in EXTRA_DIAGNOSTIC_DEFAULTS}
+            omitted = {*EXTRA_DIAGNOSTIC_DEFAULTS, 'retry_pending', 'failed_reasons'}
+            return {target: {key: value for key, value in row.items() if key not in omitted}
                     for target, row in summaries(out).items()}
 
         dest = self.root / 'old-release'
@@ -521,15 +534,251 @@ class Extra(unittest.TestCase):
             row = summaries(restored)[target]
             self.assertEqual(row['received'], 1)
             self.assertEqual({key: row[key] for key in EXTRA_DIAGNOSTIC_DEFAULTS}, EXTRA_DIAGNOSTIC_DEFAULTS)
+            self.assertEqual(row['retry_pending'], 0)
+            self.assertEqual(row['failed_reasons'], {LEGACY_FAILURE_REASON: 1} if target == 'expc' else {})
 
-    def test_non_json_and_missing_keys_are_failed_without_files(self):
+    def test_non_json_is_retried_and_missing_fields_fail_without_files(self):
         bad = detail('expc', '02')
         del bad['ExpcService']['회답']
         transport = [listing('expc', ['01', '02']), bad, *([b'<html>Error</html>'] * 4), listing('detc', [])]
         self.run_collect(transport)
         checkpoint = Checkpoint(self.out, 'expc')
-        self.assertEqual(checkpoint.errors, {'01': 'FAILED', '02': 'FAILED'})
+        self.assertEqual(checkpoint.errors, {'02': 'FAILED'})
+        self.assertEqual(checkpoint.counts()['failed_reasons'], {'EXTRA_DETAIL_FIELDS_MISSING': 1})
+        self.assertEqual(checkpoint.retries['01']['code'], RETRIES_EXHAUSTED)
+        self.assertEqual(checkpoint.counts()['retry_pending'], 1)
         self.assertFalse((checkpoint.out / 'raw').exists())
+
+    def test_good_response_counts_retry_before_after_and_across_targets(self):
+        cases = (
+            (['01', '02'], [detail('expc', '02'), {}], [], [], '01'),
+            (['01', '02'], [{}, detail('expc', '01')], [], [], '02'),
+            (['01'], [{}], ['02'], [detail('detc', '02')], '01'),
+        )
+        for index, (expc, first, detc, second, sid) in enumerate(cases):
+            with self.subTest(case=index):
+                self.out = self.root / f'case-{index}'
+                self.run_collect([listing('expc', expc), *first, listing('detc', detc), *second], day=TODAY)
+                checkpoint = Checkpoint(self.out, 'expc')
+                self.assertEqual(checkpoint.retries, {sid: {'count': 1, 'code': MISSING_ROOT,
+                                                            'day': TODAY.isoformat()}})
+                self.assertNotIn(sid, checkpoint.errors)
+                self.assertEqual(checkpoint.counts()['retry_pending'], 1)
+                self.assertEqual(checkpoint.counts()['remaining'], 1)
+                for _ in range(3):
+                    self.assertEqual(self.run_collect([], day=TODAY)[1], [])
+                self.assertEqual(Checkpoint(self.out, 'expc').retries, checkpoint.retries)
+                result, calls = self.run_collect([detail('expc', sid)], day=TOMORROW)
+                self.assertEqual(result, 'DETAILS_ATTEMPTED')
+                self.assertEqual(calls, [('lawService.do', 'expc', sid)])
+                checkpoint = Checkpoint(self.out, 'expc')
+                self.assertTrue(checkpoint.raw_path(sid).is_file())
+                self.assertEqual(checkpoint.retries, {})
+                self.assertEqual(json.loads(checkpoint.detail_state_path.read_bytes())['retries'], {})
+
+    def test_third_counted_day_fails_with_last_code_and_no_detail(self):
+        self.run_collect([listing('expc', ['01', '02', '03', '04']), {}, detail('expc', '03')],
+                         limit=3, day=TODAY)
+        self.run_collect([{}, detail('expc', '02')], limit=2, day=TOMORROW)
+        checkpoint = Checkpoint(self.out, 'expc')
+        self.assertEqual(checkpoint.retries['04']['count'], 2)
+        day_three = TODAY + timedelta(days=4)
+        result, calls = self.run_collect([*HTML_ERRORS, detail('expc', '01')], limit=5, day=day_three)
+        self.assertEqual((result, len(calls)), ('DAILY_CALL_CAP', 5))
+        checkpoint = Checkpoint(self.out, 'expc')
+        self.assertFalse(checkpoint.raw_path('04').exists())
+        self.assertEqual(checkpoint.errors, {'04': 'FAILED'})
+        self.assertEqual(checkpoint.counts()['retry_pending'], 0)
+        self.assertEqual(checkpoint.counts()['remaining'], 0)
+        self.assertEqual(checkpoint.counts()['failed_reasons'], {RETRIES_EXHAUSTED: 1})
+
+    def test_no_response_counts_only_from_third_distinct_outage_day(self):
+        history = self.out / OUTAGE_DAYS_FILE
+        result, _ = self.run_collect([listing('expc', ['01']), {}], limit=2, day=TODAY)
+        self.assertEqual(result, 'DAILY_CALL_CAP')
+        self.assertEqual(Checkpoint(self.out, 'expc').retries, {})
+        result, calls = self.run_collect([{}, listing('detc', [])], day=TODAY)
+        self.assertEqual((result, len(calls)), ('DETAILS_ATTEMPTED', 2))
+        self.assertEqual(json.loads(history.read_bytes()), [TODAY.isoformat()])
+        self.run_collect([{}], day=TOMORROW)
+        self.assertEqual(Checkpoint(self.out, 'expc').retries, {})
+        third = TOMORROW + timedelta(days=1)
+        self.run_collect([{}], day=third)
+        self.assertEqual(len(json.loads(history.read_bytes())), 3)
+        self.assertEqual(Checkpoint(self.out, 'expc').retries['01']['count'], 1)
+        self.assertEqual(self.run_collect([], day=third)[1], [])
+        self.run_collect([detail('expc', '01')], day=third + timedelta(days=1))
+        self.assertFalse(history.exists())
+
+    def test_stops_one_target_after_ten_mixed_failures_and_continues_other(self):
+        ids = [str(n) for n in range(1, 12)]
+        stopped = set()
+        result, calls = self.run_collect([listing('expc', ids), *([{}, *HTML_ERRORS] * 5),
+                                          listing('detc', ['01']), detail('detc', '01')],
+                                         day=TODAY, stopped=stopped)
+        self.assertEqual(stopped, {'expc'})
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual(calls[-2:], [('lawSearch.do', 'detc', None), ('lawService.do', 'detc', '01')])
+        checkpoint = Checkpoint(self.out, 'expc')
+        self.assertEqual(set(checkpoint.retries), set(ids[1:]))
+        self.assertEqual(checkpoint.counts()['remaining'], 11)
+        self.assertEqual(checkpoint.errors, {})
+
+    def test_nine_failures_then_a_good_response_reset_the_streak(self):
+        ids = [str(n) for n in range(1, 20)]
+        stopped = set()
+        result, _ = self.run_collect([listing('expc', ids), *([{}] * 9), detail('expc', '10'),
+                                      *([{}] * 9), listing('detc', [])], day=TODAY, stopped=stopped)
+        self.assertEqual(result, 'DETAILS_ATTEMPTED')
+        self.assertEqual(stopped, set())
+        self.assertEqual(Checkpoint(self.out, 'expc').counts()['retry_pending'], 18)
+
+    def test_outage_reports_stop_and_preserves_loadable_checkpoint(self):
+        ids = [str(n) for n in range(1, 12)]
+        transport = Transport([listing('expc', ids), *([{}] * 10), listing('detc', ['01']), {}])
+        summary = self.root / 'summary'
+        output = io.StringIO()
+        with patch.dict(os.environ, {'LAW_OC': CREDENTIAL, 'GITHUB_STEP_SUMMARY': str(summary),
+                                     'COLLECT_KST_DAY': TODAY.isoformat()}, clear=True), patch.object(
+                law, 'now', return_value=datetime.combine(TODAY, time(), law.KST)), patch(
+                'collect_extra.collector_daily_calls', return_value=law.DailyCalls(self.out, 50)), patch(
+                'collect_extra.ExtraClient', side_effect=lambda *args, **kwargs:
+                ExtraClient(*args, transport=transport, **kwargs)), patch(
+                'bblove_extra_collect.TARGETS', tuple(SCHEMAS)), redirect_stdout(output):
+            self.assertEqual(main(['collect', '--out', str(self.out)]), 1)
+            report(self.out)
+        message = 'EXTRA_COLLECT_FAILED:EXTRA_DETAIL_OUTAGE 0 0 1 10 1 1'
+        self.assertIn(message, output.getvalue())
+        self.assertIn(message, summary.read_text())
+        self.assertIn('expc · 연속 실패로 멈춤', summary.read_text())
+        self.assertIn('다시 받을 문서 0 · 실패 사유 없음', summary.read_text())
+        for target in SCHEMAS:
+            checkpoint = Checkpoint(self.out, target)
+            self.assertEqual(checkpoint.errors, {})
+            self.assertEqual(checkpoint.retries, {})
+        self.assertEqual(json.loads((self.out / OUTAGE_DAYS_FILE).read_bytes()), [TODAY.isoformat()])
+        self.assertEqual(transport.calls[-1], ('lawService.do', 'detc', '01'))
+
+    def test_budget_takes_precedence_over_outage_and_finishes_accounting(self):
+        ids = [str(n) for n in range(1, 12)]
+        stopped = set()
+        result, calls = self.run_collect([listing('expc', ids), *([{}] * 10)],
+                                         limit=11, day=TODAY, stopped=stopped)
+        self.assertEqual((result, len(calls)), ('DAILY_CALL_CAP', 11))
+        self.assertEqual(stopped, {'expc'})
+        self.assertEqual(json.loads((self.out / OUTAGE_DAYS_FILE).read_bytes()), [TODAY.isoformat()])
+        self.assertEqual(Checkpoint(self.out, 'expc').retries, {})
+
+    def test_data_failures_use_only_fixed_codes(self):
+        schema = SCHEMAS['detc']
+        cp = Checkpoint(self.out, 'detc')
+        cp.fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('detc', ['01', '02', '03', '04'])])))
+        client = law.Client(CREDENTIAL, transport=Transport([detail('detc', '04', **{schema.title: ''})]))
+        request = client.get
+        with patch.object(client, 'get', side_effect=[
+                request('lawService.do', {'target': 'detc', 'ID': '04'}, original=True),
+                RecursionError('fixture parser text'), ValueError('fixture parser text'), ({}, b'{}')]):
+            with patch('bblove_extra_collect.TARGETS', ('detc',)):
+                self.assertEqual(collect(client, self.out, TODAY), 'DETAILS_ATTEMPTED')
+        cp = Checkpoint(self.out, 'detc')
+        self.assertEqual(cp.errors, {'04': 'FAILED', '03': 'FAILED', '02': 'FAILED'})
+        self.assertEqual(cp.counts()['failed_reasons'],
+                         {'EXTRA_DETAIL_FIELDS_EMPTY': 1, 'NESTING_LIMIT': 1, 'EXTRA_DETAIL_OTHER': 1})
+        self.assertEqual(cp.retries['01']['count'], 1)
+        self.assertNotIn('fixture parser text', cp.detail_state_path.read_text())
+
+    def test_next_work_day_includes_other_extra_targets_and_treaty(self):
+        self.run_collect([listing('expc', ['01', '02']), {}, detail('expc', '01'), listing('detc', [])],
+                         day=TODAY)
+        treaty_day = TODAY + timedelta(days=5)
+        with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=treaty_day):
+            self.assertEqual(next_work_day(self.out, TODAY), TOMORROW)
+            self.assertEqual(next_work_day(self.out, TOMORROW), TOMORROW)
+            detc = Checkpoint(self.out, 'detc')
+            law.save(detc.catalog_path, {'total': 2, 'page': 2, 'ids': {'01': None}})
+            self.assertEqual(next_work_day(self.out, TODAY), TODAY)
+            law.save(detc.catalog_path, {'total': 1, 'page': 2, 'ids': {'01': None}})
+            self.assertEqual(next_work_day(self.out, TODAY), TODAY)
+            law.save(detc.catalog_path, {'total': 0, 'page': 1, 'ids': {}})
+        with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=TODAY):
+            self.assertEqual(next_work_day(self.out, TODAY), TODAY)
+
+    def test_retry_state_round_trip_and_target_only_discard_once_per_commit(self):
+        self.run_collect([listing('expc', ['01', '02', '03']), {}, detail('expc', '02'),
+                          detail('expc', '01', 안건명=''), listing('detc', ['01']), detail('detc', '01')],
+                         day=TODAY)
+        dest = self.root / 'release'
+        manifest = package(self.out, dest, self.root / 'scan')
+        self.assertEqual(verify(dest), manifest)
+        self.assertEqual(manifest['targets']['expc']['retry_pending'], 1)
+        self.assertEqual(manifest['targets']['expc']['failed_reasons'], {'EXTRA_DETAIL_FIELDS_EMPTY': 1})
+        restored = self.root / 'restored'
+        restore(restored, dest, 'fixture', verify, summaries)
+        self.assertEqual(summaries(restored), summaries(self.out))
+        original = Checkpoint(self.out, 'expc')
+        cp = Checkpoint(restored, 'expc')
+        self.assertEqual(cp.detail_state(), original.detail_state())
+        entry = cp.retries['03']
+        cases = ({'unknown': entry}, {'03': dict(entry, count=3)}, {'03': dict(entry, count=True)},
+                 {'03': dict(entry, code='FIXTURE_OTHER')}, {'03': dict(entry, day='20261206')})
+        other = Checkpoint(restored, 'detc').catalog_path
+        kept = other.read_bytes()
+        for retries in cases:
+            with self.subTest(retries=retries):
+                broken = dict(original.detail_state(), retries=retries)
+                sha = 'a' * 40
+                law.save(cp.detail_state_path, broken)
+                with self.assertRaisesRegex(ValueError, '^EXTRA_CHECKPOINT_INVALID$'):
+                    Checkpoint(restored, 'expc')
+                # Give each invalid fixture its first recovery on this commit.
+                (restored / DISCARD_FILE).unlink(missing_ok=True)
+                log = io.StringIO()
+                with patch.dict(os.environ, {'GITHUB_SHA': sha}, clear=True), redirect_stdout(log):
+                    sources = restore(restored, dest, 'fixture', verify, summaries)
+                    self.assertEqual(sources['expc'], 'Release fixture')
+                    self.assertEqual(sources['detc'], '캐시')
+                    self.assertEqual(Checkpoint(restored, 'expc').detail_state(), original.detail_state())
+                    law.save(cp.detail_state_path, broken)
+                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                        restore(restored, dest, 'fixture', verify, summaries)
+                self.assertIn('EXTRA_LOCAL_CHECKPOINT_DISCARDED expc EXTRA_CHECKPOINT_INVALID 1', log.getvalue())
+                self.assertEqual(other.read_bytes(), kept)
+
+    def test_stale_retries_after_raw_or_outcome_write_are_ignored(self):
+        self.run_collect([listing('expc', ['01', '02', '03']), {}, {}, detail('expc', '01'),
+                          listing('detc', [])], day=TODAY)
+        cp = Checkpoint(self.out, 'expc')
+        # Simulate an interruption just after each durable terminal write.
+        client = law.Client(CREDENTIAL, transport=Transport([
+            detail('expc', '03'), detail('expc', '02', 안건명='')]))
+        with patch.object(cp, 'clear_retry', side_effect=OSError('fixture')):
+            with self.assertRaises(OSError):
+                cp.fetch_details(client, TOMORROW, DetailRun())
+        cp = Checkpoint(self.out, 'expc')
+        self.assertTrue(cp.raw_path('03').is_file())
+        self.assertEqual(set(cp.retries), {'02'})
+        with patch.object(cp, 'clear_retry', side_effect=OSError('fixture')):
+            with self.assertRaises(OSError):
+                cp.fetch_details(client, TOMORROW, DetailRun())
+        cp = Checkpoint(self.out, 'expc')
+        self.assertEqual(cp.retries, {})
+        self.assertEqual(cp.counts()['failed_reasons'], {'EXTRA_DETAIL_FIELDS_EMPTY': 1})
+
+    def test_interrupted_third_failure_write_keeps_second_attempt(self):
+        self.run_collect([listing('expc', ['01', '02', '03']), {}, detail('expc', '02')],
+                         limit=3, day=TODAY)
+        self.run_collect([{}, detail('expc', '01')], limit=2, day=TOMORROW)
+        cp = Checkpoint(self.out, 'expc')
+        third = TOMORROW + timedelta(days=1)
+        with patch.object(cp, 'save_outcomes', side_effect=OSError('fixture')):
+            with self.assertRaises(OSError):
+                cp.count_retries({'03': MISSING_ROOT}, third)
+        cp = Checkpoint(self.out, 'expc')
+        self.assertEqual(cp.errors, {})
+        self.assertEqual(cp.failed_reasons, {})
+        self.assertEqual(cp.retries['03']['count'], 2)
+        cp.count_retries({'03': MISSING_ROOT}, third)
+        self.assertEqual(Checkpoint(self.out, 'expc').counts()['failed_reasons'], {MISSING_ROOT: 1})
 
     def test_privacy_gate_excludes_exactly_five_percent_and_halts_above(self):
         ids = [str(i) for i in range(1, 21)]

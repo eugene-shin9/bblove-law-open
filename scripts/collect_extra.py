@@ -2,7 +2,7 @@
 """Collect, package and report the extra DRF catalogs."""
 import argparse
 from json import dumps
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import os
 from pathlib import Path
@@ -15,8 +15,9 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
 from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
-                                 ExtraClient, collect, extra_daily_ceiling, open_checkpoint)
-from bblove_law_all import (collector_daily_calls, finish_daily_calls, now,
+                                 ExtraClient, collect, collection_day, extra_daily_ceiling,
+                                 open_checkpoint)
+from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
 from bblove_treaty_collect import RUN_ERRORS
@@ -153,12 +154,19 @@ def verify(dest):
 
 
 def next_work_day(out, day):
+    due = open_checkpoint(out, 'trty').next_work_day(day)
     for target in SCHEMAS:
         checkpoint = open_checkpoint(out, target)
-        # The manifest still counts skipped serials as missing documents, but they cannot be requested.
-        if not checkpoint.listed or checkpoint.counts()['remaining'] > checkpoint.stats['list_serial_invalid']:
+        if not checkpoint.listed:
             return day
-    return open_checkpoint(out, 'trty').next_work_day(day)
+        # Invalid serials count as missing documents but cannot be requested.
+        requestable = checkpoint.counts()['remaining'] - checkpoint.stats['list_serial_invalid']
+        if requestable > 0:
+            counted_today = sum(entry['day'] == day.isoformat() for entry in checkpoint.retries.values())
+            if counted_today != requestable:
+                return day
+            due = min(due, day + timedelta(days=1))
+    return due
 
 
 def run_collection(out, seconds, attempts):
@@ -166,13 +174,21 @@ def run_collection(out, seconds, attempts):
     if not credential:
         raise ValueError('LAW_OC_NOT_AVAILABLE')
     daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
+    stopped = set()
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
     try:
-        client = ExtraClient(credential, seconds=seconds, daily=daily)
-        reason = collect(client, out, attempts=attempts)
+        try:
+            client = ExtraClient(credential, seconds=seconds, daily=daily)
+            reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped)
+        finally:
+            if summary and stopped:
+                with open(summary, 'a', encoding='utf-8') as stream:
+                    for target in SCHEMAS:
+                        if target in stopped:
+                            stream.write(f'\n- {target} · 연속 실패로 멈춤\n')
         counted = sum(sum(counts.values()) for counts in attempts.values())
         if counted != client.calls:
             raise ValueError('EXTRA_CALL_COUNT_MISMATCH')
-        summary = os.environ.get('GITHUB_STEP_SUMMARY')
         if summary:
             with open(summary, 'a', encoding='utf-8') as stream:
                 stream.write(f'\n수집 종료 · {reason} · 이번 실행 API 호출 {counted}회\n')
@@ -198,6 +214,8 @@ def report(out):
                 stream.write(' · 개인정보 관문 5% 초과로 게시 중단')
             stream.write('\n')
             if target != 'trty':
+                reasons = ' · '.join(f'{code} {count}' for code, count in row['failed_reasons'].items())
+                stream.write(f"  - 다시 받을 문서 {row['retry_pending']} · 실패 사유 {reasons or '없음'}\n")
                 stream.write(f"  - 목록 날짜 오류 {row['list_date_invalid']} · 제목/번호 오류 "
                              f"{row['list_row_invalid']} · 일련번호 오류 {row['list_serial_invalid']} · "
                              f"받은 문서 날짜 없음 {row['detail_date_missing']}\n")
@@ -241,11 +259,11 @@ def main(argv=None):
         if args.action == 'resume':
             report_resume(download_and_restore(args.out, verify, summaries))
         elif args.action == 'check-work':
-            day = now().date()
+            day = collection_day()
             if next_work_day(args.out, day) > day:
                 write_outputs(skip='true')
                 with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-                    stream.write('요청 가능한 남은 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
+                    stream.write('오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
         elif args.action == 'collect':
             run_collection(args.out, args.seconds, attempts)
         elif args.action == 'report':
