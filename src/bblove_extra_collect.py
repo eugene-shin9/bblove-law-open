@@ -1,14 +1,16 @@
 """Resumable collection of treaties, interpretations and Constitutional Court decisions."""
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import date
 from html import unescape
+import os
 import re
 from string import punctuation
 import time
 from unicodedata import category, name
 
 from bblove_committee_release import gate
-from bblove_law_all import Client, budget_reason, save, write_raw
+from bblove_law_all import Client, budget_reason, now, save, write_raw
 from bblove_precedent_collect import save_manifest
 from bblove_storage import strict_json
 
@@ -26,6 +28,59 @@ EXTRA_DIAGNOSTIC_DEFAULTS = {
     'list_serial_invalid': 0,
     'detail_date_missing': 0,
 }
+
+
+DETAIL_STATE_FILE = 'detail-retries.json'
+OUTAGE_DAYS_FILE = 'detail-outage-days.json'
+DETAIL_FAILURE_LIMIT = 10
+RETRYABLE_DETAIL_CODES = frozenset({'REQUEST_FAILED_AFTER_RETRIES', 'EXTRA_OBJECT_MISSING'})
+DETAIL_FAILURE_CODES = RETRYABLE_DETAIL_CODES | {
+    'EXTRA_DETAIL_IDENTITY', 'EXTRA_DETAIL_FIELDS_MISSING', 'EXTRA_DETAIL_FIELDS_EMPTY',
+    'EXTRA_SERIAL_INVALID', 'NESTING_LIMIT', 'EXTRA_DETAIL_OTHER',
+}
+LEGACY_FAILURE_REASON = '(사유 기록 전)'
+
+
+def collection_day():
+    day = os.environ.get('COLLECT_KST_DAY')
+    return date.fromisoformat(day) if day else now().date()
+
+
+def canonical_day(value):
+    if not isinstance(value, str) or date.fromisoformat(value).isoformat() != value:
+        raise ValueError('EXTRA_CHECKPOINT_INVALID')
+    return value
+
+
+def detail_failure_reason(exc):
+    if isinstance(exc, RecursionError):
+        return 'NESTING_LIMIT'
+    if len(exc.args) == 1 and type(exc.args[0]) is str and exc.args[0] in DETAIL_FAILURE_CODES:
+        return exc.args[0]
+    return 'EXTRA_DETAIL_OTHER'
+
+
+@dataclass
+class DetailRun:
+    responses: int = 0
+    failures: dict = field(default_factory=dict)
+    stopped: set = field(default_factory=set)
+
+    def finish(self, out, day):
+        path = out / OUTAGE_DAYS_FILE
+        if self.responses:
+            path.unlink(missing_ok=True)
+        elif self.failures:
+            # This history is shared by the two targets and only lives in the cache.
+            days = strict_json(path.read_bytes()) if path.exists() else []
+            if not isinstance(days, list):
+                raise ValueError('EXTRA_CHECKPOINT_INVALID')
+            days = sorted({day.isoformat(), *(canonical_day(value) for value in days)})[-3:]
+            save(path, days)
+            if len(days) < 3:
+                return
+        for checkpoint, failures in self.failures.items():
+            checkpoint.count_retries(failures, day)
 
 
 class ExtraClient(Client):
@@ -241,6 +296,7 @@ class Checkpoint:
         self.target = target
         self.catalog_path = self.out / 'catalog.json'
         self.errors_path = self.out / 'outcomes.json'
+        self.detail_state_path = self.out / DETAIL_STATE_FILE
         self.total, self.page, self.ids = None, 1, {}
         self.errors = {}
         catalog = {}
@@ -263,6 +319,7 @@ class Checkpoint:
             if (not self.listed or self.errors.keys() - self.ids.keys()
                     or any(value not in ('FAILED', 'EXCLUDED') for value in self.errors.values())):
                 raise ValueError('EXTRA_CHECKPOINT_OUTCOMES_INVALID')
+        self.retries, self.failed_reasons = self.read_detail_state()
         self.pending_detail = catalog.get('pending_detail_date_missing')
         if 'pending_detail_date_missing' in catalog:
             pending = self.pending_detail
@@ -289,11 +346,77 @@ class Checkpoint:
     def raw_path(self, sid):
         return self.out / 'raw' / f'{sid}.json'
 
-    def record(self, sid, status):
-        self.errors[sid] = status
+    def read_detail_state(self):
+        if not self.detail_state_path.exists():
+            return {}, {}
+        try:
+            state = strict_json(self.detail_state_path.read_bytes())
+            if (not isinstance(state, dict) or state.keys() != {'retries', 'failed_reasons'}
+                    or any(not isinstance(entries, dict) or entries.keys() - self.ids.keys()
+                           for entries in state.values())):
+                raise ValueError('EXTRA_CHECKPOINT_INVALID')
+            retries = {}
+            for sid, entry in state['retries'].items():
+                # An interruption between the raw/outcome write and cleanup can leave a stale retry.
+                if sid in self.errors or self.raw_path(sid).is_file():
+                    continue
+                if (not isinstance(entry, dict) or entry.keys() != {'count', 'code', 'day'}
+                        or type(entry['count']) is not int or entry['count'] not in (1, 2)
+                        or not isinstance(entry['code'], str) or entry['code'] not in RETRYABLE_DETAIL_CODES):
+                    raise ValueError('EXTRA_CHECKPOINT_INVALID')
+                canonical_day(entry['day'])
+                retries[sid] = entry
+            reasons = {sid: code for sid, code in state['failed_reasons'].items()
+                       if self.errors.get(sid) == 'FAILED'}
+            if any(not isinstance(code, str) or code not in DETAIL_FAILURE_CODES for code in reasons.values()):
+                raise ValueError('EXTRA_CHECKPOINT_INVALID')
+            return retries, reasons
+        except (ValueError, RecursionError):
+            raise ValueError('EXTRA_CHECKPOINT_INVALID') from None
+
+    def detail_state(self):
+        return {'retries': self.retries, 'failed_reasons': self.failed_reasons}
+
+    def save_detail_state(self):
+        save(self.detail_state_path, self.detail_state())
+
+    def save_outcomes(self, outcomes):
+        self.errors.update(outcomes)
         save(self.errors_path, self.errors)
-        if sid == self.pending_detail:
+        if self.pending_detail in outcomes:
             self.save_catalog()
+
+    def record(self, sid, status, reason=None):
+        if reason is not None:
+            self.failed_reasons[sid] = reason
+            self.save_detail_state()
+        self.save_outcomes({sid: status})
+        self.clear_retry(sid)
+
+    def clear_retry(self, sid):
+        if self.retries.pop(sid, None) is not None:
+            self.save_detail_state()
+
+    def count_retries(self, failures, day):
+        day = day.isoformat()
+        exhausted = {}
+        for sid, code in failures.items():
+            previous = self.retries.get(sid, {})
+            if previous.get('day') == day:
+                continue
+            count = previous.get('count', 0) + 1
+            if count == 3:
+                self.failed_reasons[sid] = code
+                exhausted[sid] = 'FAILED'
+            else:
+                self.retries[sid] = {'count': count, 'code': code, 'day': day}
+        # Commit reasons first and keep the previous count until the outcome is durable.
+        self.save_detail_state()
+        if exhausted:
+            self.save_outcomes(exhausted)
+            for sid in exhausted:
+                del self.retries[sid]
+            self.save_detail_state()
 
     def read(self, sid):
         path = self.raw_path(sid)
@@ -327,7 +450,7 @@ class Checkpoint:
                 self.page += 1
             self.save_catalog()
 
-    def fetch_details(self, client):
+    def fetch_details(self, client, day, run):
         # A legacy release has raw documents but no source catalog or outcome IDs.
         # Reconcile the recovered documents against the new list before spending detail calls.
         raw_dir = self.out / 'raw'
@@ -335,8 +458,11 @@ class Checkpoint:
             raise ValueError('RESUME_SOURCE_INVALID')
         # Keep newest known dates first. Undated entries have no basis for recency priority.
         ordered = sorted(self.ids, key=lambda sid: (self.ids[sid] or '', int(sid)), reverse=True)
+        consecutive = 0
+        day = day.isoformat()
         for sid in ordered:
-            if sid in self.errors or self.raw_path(sid).is_file():
+            if (sid in self.errors or self.raw_path(sid).is_file()
+                    or self.retries.get(sid, {}).get('day') == day):
                 continue
             try:
                 doc, raw = client.get('lawService.do', {'target': self.target, 'ID': sid}, original=True)
@@ -345,8 +471,20 @@ class Checkpoint:
             except (ValueError, RecursionError) as exc:
                 if budget_reason(exc):
                     raise
-                self.record(sid, 'FAILED')
+                code = detail_failure_reason(exc)
+                if code in RETRYABLE_DETAIL_CODES:
+                    run.failures.setdefault(self, {})[sid] = code
+                    consecutive += 1
+                    if consecutive == DETAIL_FAILURE_LIMIT:
+                        run.stopped.add(self.target)
+                        break
+                    continue
+                run.responses += 1
+                consecutive = 0
+                self.record(sid, 'FAILED', code)
                 continue
+            run.responses += 1
+            consecutive = 0
             if excluded:
                 self.record(sid, 'EXCLUDED')
             else:
@@ -360,13 +498,17 @@ class Checkpoint:
                 if missing_date:
                     self.stats['detail_date_missing'] += 1
                     self.save_catalog()
+                self.clear_retry(sid)
 
     def counts(self):
         received = sum(self.raw_path(sid).is_file() for sid in self.ids)
         failed = list(self.errors.values()).count('FAILED')
         excluded = len(self.errors) - failed
+        reasons = Counter(self.failed_reasons.get(sid, LEGACY_FAILURE_REASON)
+                          for sid, status in self.errors.items() if status == 'FAILED')
         return {'total': self.total, 'listed': len(self.ids), 'received': received, 'failed': failed,
-                'excluded': excluded,
+                'excluded': excluded, 'retry_pending': len(self.retries),
+                'failed_reasons': dict(sorted(reasons.items())),
                 'remaining': None if self.total is None else self.total - received - failed - excluded,
                 **self.stats}
 
@@ -378,7 +520,12 @@ def open_checkpoint(out, target):
     return Checkpoint(out, target)
 
 
-def collect(client, out, *, attempts=None):
+def collect(client, out, day=None, *, attempts=None, stopped=None):
+    day = collection_day() if day is None else day
+    run = DetailRun()
+    if stopped is not None:
+        run.stopped = stopped
+    reason = None
     for target in TARGETS:
         checkpoint = open_checkpoint(out, target)
         before = client.metrics() if attempts is not None else None
@@ -386,10 +533,13 @@ def collect(client, out, *, attempts=None):
             checkpoint.clear_run_error()
         try:
             checkpoint.fetch_catalog(client)
-            checkpoint.fetch_details(client)
+            if target == 'trty':
+                checkpoint.fetch_details(client)
+            else:
+                checkpoint.fetch_details(client, day, run)
         except (ValueError, RecursionError) as exc:
             if reason := budget_reason(exc):
-                return reason
+                break
             if target != 'trty':
                 raise
             checkpoint.record_run_error(exc)
@@ -400,4 +550,9 @@ def collect(client, out, *, attempts=None):
                     kind: after.get(key, 0) - before.get(key, 0)
                     for kind, key in (('list', 'catalog_request_attempts'), ('detail', 'detail_request_attempts'))
                 }
+    run.finish(out, day)
+    if reason:
+        return reason
+    if run.stopped and not run.responses:
+        raise ValueError('EXTRA_DETAIL_OUTAGE')
     return 'DETAILS_ATTEMPTED'
