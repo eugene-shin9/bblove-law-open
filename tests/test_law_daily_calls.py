@@ -1,6 +1,8 @@
 """Offline coverage of current-law request admissions and resume scheduling."""
 from copy import deepcopy
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+import io
 import json
 from pathlib import Path
 import sys
@@ -12,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from remote_ledger_fixture import FakeTagAPI
-from test_collection_finish import response
+from test_collection_finish import PartialLawClient, response
 from test_full_law_collection import DATE, DOC, ROW, ROOT
 
 import bblove_law_all as law
@@ -54,18 +56,69 @@ class TestDailyCalls(unittest.TestCase):
     def known_pages(self, list_count=1):
         law.save(self.out / 'manifest.json', {'list_count': list_count})
 
-    def run_collection(self, cap=None, *, transport=None):
+    def run_collection(self, cap=None, *, transport=None, client=None, partial_ok=True):
         client_factory = law.Client
         env = {'LAW_OC': 'synthetic-credential', 'GITHUB_OUTPUT': str(self.output)}
         if cap is not None:
             env['LAW_ALL_DAILY_CALLS'] = str(cap)
+        argv = ['collector', '--out', str(self.out)]
+        if partial_ok:
+            argv.append('--partial-ok')
         with (patch.dict('os.environ', env, clear=True),
               patch.object(law, 'now', side_effect=lambda: self.clock),
               patch.object(law, 'today', side_effect=lambda: self.clock.strftime('%Y%m%d')),
-              patch.object(law, 'Client', side_effect=lambda *args, **kw: client_factory(
+              patch.object(law, 'Client', side_effect=lambda *args, **kw: client or client_factory(
                   *args, transport=transport or self.transport, **kw)),
-              patch.object(sys, 'argv', ['collector', '--out', str(self.out), '--partial-ok'])):
+              patch.object(sys, 'argv', argv)):
             return law.main()
+
+    def test_partial_exit_line_and_output_with_and_without_partial_ok(self):
+        for partial_ok in (True, False):
+            with self.subTest(partial_ok=partial_ok):
+                client = PartialLawClient({'200001'}, 'DAILY_CALL_CAP')
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(self.run_collection(client=client, partial_ok=partial_ok),
+                                     0 if partial_ok else 1)
+                pending = self.read('manifest.json')['status_counts'].get('PENDING', 0)
+                self.assertTrue(stdout.getvalue().endswith(
+                    'COLLECTION_INCOMPLETE\n'
+                    f'COLLECTION_EXIT PARTIAL_BUDGET document_failures=1 limit=5 pending={pending}\n'))
+                self.assertTrue(self.output.read_text().endswith('exit_reason=PARTIAL_BUDGET\ncomplete=false\n'))
+                self.out = self.out.with_name('without-partial-ok')
+
+    def test_catalog_exit_ignores_previous_complete_manifest(self):
+        previous = {'status': 'COMPLETE', 'list_count': 101, 'documents': [{'id': '000001', 'status': 'SUCCESS'}]}
+        law.save(self.out / 'manifest.json', previous)
+        first_page = [dict(ROW, 법령ID=f'{i:06d}') for i in range(1, 101)]
+        first_page_response = encode({'LawSearch': {'totalCnt': 101, 'law': first_page}})
+        for expected, cap, raw, result in (
+                ('PARTIAL_BUDGET', 1, first_page_response, 0),
+                ('CATALOG_FAILED', 2, b'{}', 1)):
+            with self.subTest(reason=expected):
+                self.ledger.unlink(missing_ok=True)
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    self.assertEqual(self.run_collection(cap, transport=lambda *_: response(raw)), result)
+                self.assertEqual(self.read('manifest.json'), previous)
+                self.assertTrue(stdout.getvalue().endswith(f'COLLECTION_INCOMPLETE\nCOLLECTION_EXIT {expected}\n'))
+                self.assertTrue(self.output.read_text().endswith(f'exit_reason={expected}\ncomplete=false\n'))
+
+    def test_ledger_and_credential_exit_reasons(self):
+        for env, expected in (({}, 'CREDENTIAL_MISSING'),
+                              ({'LAW_ALL_DAILY_CALLS': 'invalid'}, 'LEDGER_FAILED')):
+            with (self.subTest(reason=expected), redirect_stdout(io.StringIO()) as stdout,
+                  patch.dict('os.environ', {'GITHUB_OUTPUT': str(self.output), **env}, clear=True),
+                  patch.object(sys, 'argv', ['collector', '--out', str(self.out)])):
+                self.assertEqual(law.main(), 1)
+                self.assertTrue(stdout.getvalue().endswith(f'COLLECTION_EXIT {expected}\n'))
+                self.assertTrue(self.output.read_text().endswith(f'exit_reason={expected}\ncomplete=false\n'))
+        with (redirect_stdout(io.StringIO()) as stdout,
+              patch.object(law.DailyCalls, 'reserve',
+                           side_effect=law.DailyLedgerError('DAILY_CALL_LEDGER_IO_FAILED'))):
+            self.assertEqual(self.run_collection(), 1)
+        self.assertTrue(stdout.getvalue().endswith('COLLECTION_EXIT LEDGER_FAILED\n'))
+        self.assertTrue(self.output.read_text().endswith('exit_reason=LEDGER_FAILED\ncomplete=false\n'))
 
     def test_cap_and_next_day_resume(self):
         self.known_pages()
