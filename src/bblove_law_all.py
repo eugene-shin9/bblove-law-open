@@ -36,6 +36,9 @@ REUSE_WINDOW = timedelta(days=6)
 DAILY_CALL_LIMIT = 3500
 DAILY_CALL_CAP = 'DAILY_CALL_CAP'
 BUDGET_REASONS = {'COLLECTION_BUDGET_EXHAUSTED', DAILY_CALL_CAP}
+LAW_DOCUMENT_FAILURES = {'DETAIL_VALIDATION_FAILED', 'CURRENT_EDITION_MISMATCH'}
+# Same as MAX_EDITION_MISMATCH in scripts/build_mcp_assets_official.py.
+MAX_EDITION_MISMATCH = 20
 CARRY_READ_FAILED = 'ADDENDA_CARRY_READ_FAILED'
 CARRY_ERRORS = {CARRY_READ_FAILED, 'ADDENDA_CARRY_WRITE_FAILED'}
 DAILY_LEDGER = 'daily-calls.json'
@@ -641,6 +644,40 @@ def validate_raw(raw, row, date, *, with_warnings=False, fetch=None):
 def collection_complete(documents):
     return bool(documents) and all(e.get('status') in {'SUCCESS', 'FAILED'} and
         e.get('reason') not in BUDGET_REASONS | CARRY_ERRORS for e in documents)
+
+
+def safe_reason(reason):
+    return reason if isinstance(reason, str) and re.fullmatch(r'[A-Z_]{1,40}', reason) else 'UNKNOWN'
+
+
+def partial_collection_outcome(documents, document_failure_reasons):
+    """Classify a checkpoint independently of whether collection is complete."""
+    document_failures = Counter()
+    run_failures = Counter()
+    pending = 0
+    for entry in documents:
+        status = entry.get('status')
+        if status in {'SUCCESS', 'PENDING'}:
+            pending += status == 'PENDING'
+            continue
+        reason = entry.get('reason')
+        if status != 'FAILED' or not isinstance(reason, str) or not reason:
+            run_failures['UNKNOWN'] += 1
+        elif reason in document_failure_reasons:
+            document_failures[reason] += 1
+        elif reason not in BUDGET_REASONS:
+            run_failures[reason] += 1
+    count = sum(document_failures.values())
+    limit = max(5, (len(documents) + 99) // 100)
+    counts = {'document_failures': count, 'limit': limit, 'pending': pending}
+    if not documents:
+        return 'RUN_FAILURE UNKNOWN', counts
+    if run_failures:
+        reason = min(run_failures, key=lambda reason: (-run_failures[reason], reason))
+        return f'RUN_FAILURE {safe_reason(reason)}', counts
+    if count > limit or document_failures['CURRENT_EDITION_MISMATCH'] > MAX_EDITION_MISMATCH:
+        return 'DOCUMENT_FAILURES_OVER_LIMIT', counts
+    return 'PARTIAL_BUDGET', counts
 
 
 def failure_report(documents):
@@ -1251,6 +1288,8 @@ def collect(client, out, date, *, outcome=None):
         raise
     except Exception as exc:
         outcome['budget_only'] = budget_reason(exc) is not None
+        outcome.update(exit_reason='PARTIAL_BUDGET' if outcome['budget_only'] else 'CATALOG_FAILED',
+                       counts=None)
         save(out / 'attempt.json', {'status': 'FAILED', 'reason': 'CATALOG_FAILED',
              'detail': safe_detail(exc, getattr(client, 'credential', '')), 'api_calls': client.calls,
              'started_at': manifest['started_at']})
@@ -1289,10 +1328,11 @@ def collect(client, out, date, *, outcome=None):
                 checkpoint_seconds += time.monotonic() - checkpoint_start
                 last_checkpoint, checkpoint_count = time.monotonic(), processed
     documents = manifest['documents']
-    outcome['budget_only'] = bool(documents) and all(
-        e['status'] in {'SUCCESS', 'PENDING'} or e.get('reason') in BUDGET_REASONS
-        for e in documents)
-    manifest['status'] = 'COMPLETE' if collection_complete(documents) else 'INCOMPLETE'
+    reason, counts = partial_collection_outcome(documents, LAW_DOCUMENT_FAILURES)
+    complete = collection_complete(documents)
+    outcome.update(budget_only=reason == 'PARTIAL_BUDGET', counts=counts,
+                   exit_reason='COMPLETE' if complete else reason)
+    manifest['status'] = 'COMPLETE' if complete else 'INCOMPLETE'
     manifest.update(completed_at=stamp(), api_calls=client.calls,
                     elapsed_seconds=round(time.monotonic()-start, 2), processed_documents=processed,
                     reused_documents=sum(e.get('reused') is True for e in documents),
@@ -1365,8 +1405,8 @@ def main():
     try:
         limit = daily_limit(os.environ.get('LAW_ALL_DAILY_CALLS'))
     except ValueError as exc:
-        print(str(exc))
-        write_step_output(False)
+        print(safe_reason(str(exc)))
+        report_collection_exit('COLLECTION_EXIT', False, 'LEDGER_FAILED')
         return 1
     token = os.environ.pop('LAW_ALL_GITHUB_LEDGER_TOKEN', '')
     remote = GitHubDailyCalls(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA'], token) if token else None
@@ -1374,6 +1414,7 @@ def main():
     credential = os.environ.get('LAW_OC', '')
     if not credential:
         print('LAW_OC_NOT_AVAILABLE')
+        report_collection_exit('COLLECTION_EXIT', False, 'CREDENTIAL_MISSING')
         return 1
     outcome = {}
     try:
@@ -1382,15 +1423,28 @@ def main():
             remote.settle()
         used = daily.report()
     except DailyLedgerError as exc:
-        print(str(exc))
-        write_step_output(False)
+        print(safe_reason(str(exc)))
+        report_collection_exit('COLLECTION_EXIT', False, 'LEDGER_FAILED')
         return 1
     write_outputs(daily_calls=used, daily_limit=daily.effective_limit(daily.stopped_day if daily.stopped else now().date()),
                   daily_cap_stop=int(daily.stopped))
     print('COLLECTION_COMPLETE' if ok else 'COLLECTION_INCOMPLETE')
-    write_step_output(ok)
+    report_collection_exit('COLLECTION_EXIT', ok, outcome['exit_reason'], outcome.get('counts'))
     # Only this invocation's budget outcome qualifies; old manifests cannot hide list failures.
     return 0 if ok or (args.partial_ok and outcome.get('budget_only')) else 1
+
+
+def collection_exit_line(label, reason, counts=None):
+    line = f'{label} {reason}'
+    if counts is not None:
+        line += ' document_failures={document_failures} limit={limit} pending={pending}'.format(**counts)
+    return line
+
+
+def report_collection_exit(label, complete, reason, counts=None):
+    print(collection_exit_line(label, reason, counts))
+    write_outputs(exit_reason=reason)
+    write_step_output(complete)
 
 
 def write_step_output(complete):
