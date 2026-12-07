@@ -219,15 +219,19 @@ jobs:
           DAILY_CALLS: ${{ steps.collect.outputs.daily_calls }}
           DAILY_LIMIT: ${{ steps.collect.outputs.daily_limit }}
           DAILY_CAP_STOP: ${{ steps.collect.outputs.daily_cap_stop }}
+          EXIT_REASON: ${{ steps.collect.outputs.exit_reason }}
         run: |
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json, collections, os, pathlib
+          import json, collections, os, pathlib, re
+          code = lambda v: v if isinstance(v, str) and re.fullmatch(r'[A-Z_]{1,40}', v) else 'UNKNOWN'
           p = pathlib.Path('auto/official-all/manifest.json')
           m = json.loads(p.read_text()) if p.exists() else {}
           docs = m.get('documents', [])
           st = collections.Counter(d.get('status') for d in docs)
-          rs = collections.Counter(d.get('detail', d.get('reason')) for d in docs if d.get('status') == 'FAILED')
+          rs = collections.Counter(code(d.get('reason')) for d in docs if d.get('status') == 'FAILED')
           print(f"## 수집 진행 ({m.get('date')}) status={m.get('status')} list={m.get('list_count')} api_calls={m.get('api_calls')} elapsed={m.get('elapsed_seconds')}s")
+          if exit_reason := os.environ.get('EXIT_REASON'):
+              print(f"- 끝난 이유: {exit_reason}")
           calls, limit, stopped = (os.environ.get(k, '') for k in ('DAILY_CALLS', 'DAILY_LIMIT', 'DAILY_CAP_STOP'))
           if all(s.isdecimal() for s in (calls, limit, stopped)):
               print(f"- 오늘 호출 {calls}/{limit} / 일일 상한 중단 {stopped}")
@@ -244,19 +248,20 @@ jobs:
           PY
           python3 - <<'PY'
           # Same safe aggregates as annotations, readable through the check-run API.
-          import json, collections, pathlib
+          import json, collections, pathlib, re
+          code = lambda v: v if isinstance(v, str) and re.fullmatch(r'[A-Z_]{1,40}', v) else 'UNKNOWN'
           p = pathlib.Path('auto/official-all/manifest.json')
           m = json.loads(p.read_text()) if p.exists() else {}
           docs = m.get('documents', [])
           st = dict(collections.Counter(d.get('status') for d in docs))
-          rs = collections.Counter(d.get('reason') for d in docs if d.get('status') == 'FAILED').most_common(3)
+          rs = collections.Counter(code(d.get('reason')) for d in docs if d.get('status') == 'FAILED').most_common(3)
           a = pathlib.Path('auto/official-all/attempt.json')
           att = json.loads(a.read_text()) if a.exists() else {}
-          print(f"::notice title=collection::date={m.get('date')} status={m.get('status')} list={m.get('list_count')} docs={len(docs)} counts={st} top_failed={rs} attempt={att.get('status')}/{att.get('reason')}")
+          print(f"::notice title=collection::date={m.get('date')} status={m.get('status')} list={m.get('list_count')} docs={len(docs)} counts={st} top_failed={rs} attempt={att.get('status')}/{code(att.get('reason'))}")
           r = pathlib.Path('official-assets-report.json')
           if r.exists():
               j = json.loads(r.read_text())
-              print(f"::notice title=build::status={j.get('deterministic_status')} reason={j.get('reason')} n_docs={j.get('n_docs')} n_articles={j.get('n_articles')}")
+              print(f"::notice title=build::status={j.get('deterministic_status')} reason={code(j.get('reason'))} n_docs={j.get('n_docs')} n_articles={j.get('n_articles')}")
           PY
       - name: Credential scan of diagnostics before artifact upload
         id: scan_artifact

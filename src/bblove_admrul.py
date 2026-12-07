@@ -19,7 +19,8 @@ import unicodedata
 
 from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
                             collection_complete, collector_daily_calls, finish_daily_calls,
-                            save, stamp, today, write_step_output)
+                            partial_collection_outcome, report_collection_exit, safe_reason,
+                            save, stamp, today)
 from bblove_quality import credential_markers
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import PilotBlocked
@@ -29,6 +30,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from build_mcp_assets_official import encode, iso, META_LIMIT
 
 ADMRUL_DAILY_LIMIT = 300
+ADMRUL_DOCUMENT_FAILURES = {
+    'ADMRUL_ATTACHMENT_SHAPE', 'ADMRUL_BODY_MISSING', 'ADMRUL_BODY_SHAPE',
+    'ADMRUL_DUPLICATE_ARTICLE', 'ADMRUL_ID_INVALID', 'ADMRUL_METADATA_MISSING',
+    'ADMRUL_NOT_CURRENT', 'ADMRUL_ORG_CODE_MISMATCH',
+}
 
 
 def admrul_daily_ceiling(day):
@@ -641,11 +647,16 @@ def collect(client, out, date):
 
 def only_budget(out):
     manifest = strict_json((out / 'manifest.json').read_bytes())
+    budget_only, _, _ = collection_outcome(manifest)
+    return budget_only
+
+
+def collection_outcome(manifest):
     if manifest.get('catalog_failure'):
-        return manifest['catalog_failure'] in BUDGET_REASONS
-    docs = manifest['documents']
-    return bool(docs) and all(e['status'] in {'SUCCESS', 'PENDING'} or
-        e.get('reason') in BUDGET_REASONS for e in docs)
+        reason = manifest['catalog_failure']
+        return reason in BUDGET_REASONS, f'CATALOG_FAILED {safe_reason(reason)}', None
+    reason, counts = partial_collection_outcome(manifest['documents'], ADMRUL_DOCUMENT_FAILURES)
+    return reason == 'PARTIAL_BUDGET', 'COMPLETE' if manifest.get('status') == 'COMPLETE' else reason, counts
 
 
 def build(source, dest):
@@ -780,27 +791,34 @@ def main():
     args = ap.parse_args()
     try:
         if args.command == 'collect':
-            write_step_output(False)
             # 공개 저장소: Actions 분 제한이 없어 Client 상한(약 58분) 안에서 길게 돈다.
             if not 60 <= args.seconds <= 3400:
                 raise ValueError('ADMRUL_BUDGET_INVALID')
             credential = os.environ.get('LAW_OC', '')
             if not credential:
-                raise ValueError('CREDENTIAL_NOT_AVAILABLE')
+                print('ADMRUL_COMMAND_FAILED')
+                report_collection_exit('ADMRUL_EXIT', False, 'CREDENTIAL_MISSING')
+                return 1
             daily = collector_daily_calls(args.out, 'admrul', admrul_daily_ceiling, 'ADMRUL_DAILY_CALLS')
             complete = collect(Client(credential, seconds=args.seconds, daily=daily), args.out, today())
             finish_daily_calls(daily)
-            write_step_output(complete)
+            manifest = strict_json((args.out / 'manifest.json').read_bytes())
+            budget_only, reason, counts = collection_outcome(manifest)
             print('ADMRUL_COMPLETE' if complete else 'ADMRUL_INCOMPLETE')
-            return 0 if complete or (args.partial_ok and only_budget(args.out)) else 1
+            report_collection_exit('ADMRUL_EXIT', complete, reason, counts)
+            return 0 if complete or (args.partial_ok and budget_only) else 1
         result = build(args.out, args.dest) if args.command == 'build' else verify(args.dest, args.merge_meta)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except DailyLedgerError as exc:
-        print(str(exc))
+        print(safe_reason(str(exc)))
+        if args.command == 'collect':
+            report_collection_exit('ADMRUL_EXIT', False, 'LEDGER_FAILED')
         return 1
     except Exception:
         print('ADMRUL_COMMAND_FAILED')
+        if args.command == 'collect':
+            report_collection_exit('ADMRUL_EXIT', False, 'RUN_FAILURE ADMRUL_COMMAND_FAILED')
         return 1
 
 

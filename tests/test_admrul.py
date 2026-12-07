@@ -1,4 +1,6 @@
 """Synthetic admrul contracts. No DRF calls, deployments or real credentials."""
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import re
@@ -342,6 +344,68 @@ class AdminRules(unittest.TestCase):
         c=Fake(stop_after=0)
         self.assertFalse(A.collect(c,self.raw,'20261017'))
         with self.assertRaisesRegex(ValueError,'INCOMPLETE'):A.build(self.raw,self.dest)
+
+    def test_partial_budget_with_detail_failures(self):
+        rows = [row(i, title=f'세무조사 규정 {i}') for i in range(1, 232)]
+        stop_mst = rows[6]['행정규칙일련번호']
+
+        class BudgetFake(Fake):
+            def get(self, endpoint, params, original=False):
+                if endpoint == 'lawService.do' and params['ID'] == stop_mst:
+                    raise A.PilotBlocked('DAILY_CALL_CAP')
+                return super().get(endpoint, params, original)
+
+        for reason, n, eligible, exit_reason in (
+                ('ADMRUL_BODY_MISSING', 1, True, 'PARTIAL_BUDGET'),
+                ('ADMRUL_BODY_MISSING', 5, True, 'PARTIAL_BUDGET'),
+                ('ADMRUL_BODY_MISSING', 6, False, 'DOCUMENT_FAILURES_OVER_LIMIT'),
+                ('ADMRUL_DETAIL_FAILED', 1, False, 'RUN_FAILURE ADMRUL_DETAIL_FAILED'),
+                ('ADMRUL_METADATA_MISMATCH', 1, False, 'RUN_FAILURE ADMRUL_METADATA_MISMATCH')):
+            with self.subTest(reason=reason, n=n):
+                details = {}
+                for r in rows[:n]:
+                    doc = detail(r, body='' if reason == 'ADMRUL_BODY_MISSING' else '합성 본문')
+                    basic = doc['AdmRulService']['행정규칙기본정보']
+                    if reason == 'ADMRUL_DETAIL_FAILED':
+                        basic['시행일자'] = 'invalid'
+                    elif reason == 'ADMRUL_METADATA_MISMATCH':
+                        basic['행정규칙명'] = '다른 합성 규정'
+                    details[r['행정규칙일련번호']] = doc
+                out = self.root / f'{reason}-{n}'
+                client = BudgetFake(rows, details)
+                self.assertFalse(A.collect(client, out, DATE))
+                self.assertEqual(A.only_budget(out), eligible)
+                manifest = json.loads((out / 'manifest.json').read_bytes())
+                self.assertEqual([e['reason'] for e in manifest['documents'][:n]], [reason] * n)
+                self.assertEqual(len(manifest['documents']), 231)
+                self.assertEqual(manifest['documents'][6]['status'], 'PENDING')
+                self.assertEqual(manifest['stop_reason'], 'DAILY_CALL_CAP')
+                self.assertEqual(A.collection_outcome(manifest), (eligible, exit_reason, {
+                    'document_failures': n if reason == 'ADMRUL_BODY_MISSING' else 0,
+                    'limit': 5, 'pending': 225,
+                }))
+
+    def test_cli_catalog_exit_reasons_and_output_order(self):
+        class BrokenCatalog(Fake):
+            def get(self, *args, **kwargs):
+                raise ValueError('ADMRUL_CATALOG_SHAPE')
+
+        output = self.root / 'output'
+        env = {'LAW_OC': 'fixture-credential-only', 'GITHUB_OUTPUT': str(output)}
+        for client, result, reason in (
+                (Fake(stop_after=0), 0, 'CATALOG_FAILED COLLECTION_BUDGET_EXHAUSTED'),
+                (BrokenCatalog(), 1, 'CATALOG_FAILED ADMRUL_CATALOG_SHAPE'),
+                (Fake(), 0, 'COMPLETE')):
+            with (self.subTest(reason=reason), fake_remote_ledger('ADMRUL_DAILY_CALLS'),
+                  patch.dict(os.environ, env), redirect_stdout(io.StringIO()) as stdout,
+                  patch.object(sys, 'argv', ['admrul', 'collect', '--out', str(self.raw), '--partial-ok']),
+                  patch.object(A, 'Client', return_value=client)):
+                self.assertEqual(A.main(), result)
+                complete = reason == 'COMPLETE'
+                counts = ' document_failures=0 limit=5 pending=0' if complete else ''
+                status = 'ADMRUL_COMPLETE' if complete else 'ADMRUL_INCOMPLETE'
+                self.assertTrue(stdout.getvalue().endswith(f'{status}\nADMRUL_EXIT {reason}{counts}\n'))
+                self.assertTrue(output.read_text().endswith(f'exit_reason={reason}\ncomplete={str(complete).lower()}\n'))
 
     def test_plain_paragraphs_html_and_supplement_preserve_text(self):
         self.assertEqual(A.article_rows('첫 문단\n\n둘째 문단'),[['문단1','','첫 문단'],['문단2','','둘째 문단']])
@@ -1220,7 +1284,7 @@ class Scope(unittest.TestCase):
         (raw / 'manifest.json').write_text(json.dumps(m, ensure_ascii=False), encoding='utf-8')
         out, summary = helper.run_script(helper.workflow_script('Progress'), work)
         self.assertIn('scope=None docs_by_org={"국세청": 4, "기타": 1,', out)
-        self.assertIn('"OTHER": 1', out)
+        self.assertIn('"UNKNOWN": 1', out)
         for blob in (out, summary):
             for leaked in (self.SECRET, 'http', 'OC=', '홈택스'):
                 self.assertNotIn(leaked, blob)

@@ -19,7 +19,8 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'scripts'))
 from test_full_law_collection import FakeClient, ROW, DOC, DATE
 from bblove_law_all import (Client, collect, collection_complete, validate_raw, validate_detail_all,
-                            failure_distribution, safe_detail)
+                            CARRY_READ_FAILED, LAW_DOCUMENT_FAILURES, failure_distribution,
+                            partial_collection_outcome, read_carry, safe_detail)
 from bblove_v107_pilot import validate_detail
 from bblove_tax_p2_collect import PilotBlocked, RemoteNetworkError
 from bblove_law_transport import measured_transport
@@ -43,6 +44,120 @@ def response(raw=b'{}', status=200):
     r.status = status
     r.headers = {'Content-Type': 'application/json'}
     return r
+
+
+class PartialLawClient(FakeClient):
+    def __init__(self, detail_failures=(), budget_reason=None, fetch_failure=False):
+        rows = [dict(ROW, 법령ID=f'{i:06d}', 법령명한글=f'테스트법{i}',
+                     법령일련번호=str(200000 + i)) for i in range(1, 8)]
+        super().__init__(rows=rows)
+        self.by_mst = {row['법령일련번호']: row for row in rows}
+        self.detail_failures = detail_failures
+        self.budget_reason = budget_reason
+        self.fetch_failure = fetch_failure
+        self.requested = []
+        self.lock = threading.Lock()
+
+    def get(self, endpoint, params, **kwargs):
+        if endpoint == 'lawSearch.do':
+            return super().get(endpoint, params, **kwargs)
+        mst = params['MST']
+        with self.lock:
+            self.calls += 1
+            self.requested.append(mst)
+        if self.budget_reason and mst == '200003':
+            raise PilotBlocked(self.budget_reason)
+        if self.fetch_failure and mst == '200001':
+            raise OSError('synthetic detail fetch failure')
+        row = self.by_mst[mst]
+        doc = deepcopy(DOC)
+        doc['법령']['기본정보'].update(법령ID=row['법령ID'], 법령명_한글=row['법령명한글'],
+                                     법령일련번호=mst)
+        if mst in self.detail_failures:
+            doc['법령']['조문']['조문단위'] = []
+        return doc, encode(doc)
+
+
+class PartialOutcomeTests(unittest.TestCase):
+    def test_document_failure_limits(self):
+        for total, fail_count, code, expected in (
+                (600, 6, 'DETAIL_VALIDATION_FAILED', 'PARTIAL_BUDGET'),
+                (600, 7, 'DETAIL_VALIDATION_FAILED', 'DOCUMENT_FAILURES_OVER_LIMIT'),
+                (601, 7, 'DETAIL_VALIDATION_FAILED', 'PARTIAL_BUDGET'),
+                (100, 5, 'DETAIL_VALIDATION_FAILED', 'PARTIAL_BUDGET'),
+                (100, 6, 'DETAIL_VALIDATION_FAILED', 'DOCUMENT_FAILURES_OVER_LIMIT'),
+                (5000, 20, 'CURRENT_EDITION_MISMATCH', 'PARTIAL_BUDGET'),
+                (5000, 21, 'CURRENT_EDITION_MISMATCH', 'DOCUMENT_FAILURES_OVER_LIMIT')):
+            with self.subTest(total=total, fail_count=fail_count):
+                docs = ([{'status': 'FAILED', 'reason': code}] * fail_count
+                        + [{'status': 'PENDING'}] * (total - fail_count))
+                reason, counts = partial_collection_outcome(docs, LAW_DOCUMENT_FAILURES)
+                self.assertEqual(reason, expected)
+                self.assertEqual(counts['document_failures'], fail_count)
+                self.assertEqual(counts['pending'], total - fail_count)
+
+    def test_run_failures_are_counted_then_sorted_and_sanitized(self):
+        def failed(reason):
+            return {'status': 'FAILED', 'reason': reason}
+
+        for docs, expected in (
+                ([], 'UNKNOWN'),
+                ([{'status': 'FAILED'}], 'UNKNOWN'),
+                ([{'status': 'INVALID', 'reason': 'DAILY_CALL_CAP'}], 'UNKNOWN'),
+                ([failed('RAW_WRITE_FAILED'), failed('DETAIL_FETCH_FAILED')], 'DETAIL_FETCH_FAILED'),
+                ([failed('RAW_WRITE_FAILED')] * 2 + [failed('DETAIL_FETCH_FAILED')], 'RAW_WRITE_FAILED'),
+                ([failed('unsafe reason\ncomplete=true')], 'UNKNOWN'),
+                ([failed('A' * 41)], 'UNKNOWN')):
+            with self.subTest(expected=expected):
+                reason, _ = partial_collection_outcome(docs, LAW_DOCUMENT_FAILURES)
+                self.assertEqual(reason, f'RUN_FAILURE {expected}')
+
+    def test_budget_stops_with_document_failure_and_resume_reuses_raw(self):
+        for budget_reason in ('COLLECTION_BUDGET_EXHAUSTED', 'DAILY_CALL_CAP'):
+            with self.subTest(budget_reason=budget_reason), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                client = PartialLawClient({'200001'}, budget_reason)
+                outcome = {}
+                self.assertFalse(collect(client, out, DATE, outcome=outcome))
+                self.assertTrue(outcome['budget_only'])
+                self.assertEqual(outcome['exit_reason'], 'PARTIAL_BUDGET')
+                self.assertEqual(outcome['counts']['document_failures'], 1)
+                docs = json.loads((out / 'manifest.json').read_bytes())['documents']
+                self.assertEqual(docs[0]['reason'], 'DETAIL_VALIDATION_FAILED')
+                self.assertEqual(docs[2]['reason'], budget_reason)
+                reusable = {entry['mst'] for entry in docs if entry.get('sha256')}
+                self.assertTrue({'200001', '200002'} <= reusable)
+
+                retry = PartialLawClient()
+                self.assertTrue(collect(retry, out, DATE, outcome=outcome))
+                self.assertEqual(outcome['exit_reason'], 'COMPLETE')
+                self.assertCountEqual(retry.requested, retry.by_mst.keys() - reusable)
+
+    def test_run_failures_prevent_partial_success(self):
+        def broken_carry(path, entry, *args, **kwargs):
+            if entry['mst'] == '200001':
+                raise OSError('synthetic carry read failure')
+            return read_carry(path, entry, *args, **kwargs)
+
+        for reason in ('DETAIL_FETCH_FAILED', CARRY_READ_FAILED):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                client = PartialLawClient(budget_reason='DAILY_CALL_CAP',
+                                          fetch_failure=reason == 'DETAIL_FETCH_FAILED')
+                reader = broken_carry if reason == CARRY_READ_FAILED else read_carry
+                with patch('bblove_law_all.read_carry', side_effect=reader):
+                    outcome = {}
+                    self.assertFalse(collect(client, Path(tmp), DATE, outcome=outcome))
+                self.assertFalse(outcome['budget_only'])
+                self.assertEqual(outcome['exit_reason'], f'RUN_FAILURE {reason}')
+
+    def test_complete_takes_precedence_over_partial_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = {}
+            client = PartialLawClient({str(i) for i in range(200001, 200007)})
+            self.assertTrue(collect(client, Path(tmp), DATE, outcome=outcome))
+            self.assertFalse(outcome['budget_only'])
+            self.assertEqual(outcome['exit_reason'], 'COMPLETE')
+            self.assertEqual(outcome['counts'], {'document_failures': 6, 'limit': 5, 'pending': 0})
 
 
 class CollectionFinishTests(unittest.TestCase):
