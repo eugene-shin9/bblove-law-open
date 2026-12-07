@@ -390,10 +390,15 @@ class AdminRules(unittest.TestCase):
             def get(self, *args, **kwargs):
                 raise ValueError('ADMRUL_CATALOG_SHAPE')
 
+        class CappedCatalog(Fake):
+            def get(self, *args, **kwargs):
+                raise ValueError('DAILY_CALL_CAP')
+
         output = self.root / 'output'
         env = {'LAW_OC': 'fixture-credential-only', 'GITHUB_OUTPUT': str(output)}
         for client, result, reason in (
-                (Fake(stop_after=0), 0, 'CATALOG_FAILED COLLECTION_BUDGET_EXHAUSTED'),
+                (Fake(stop_after=0), 0, 'PARTIAL_BUDGET'),
+                (CappedCatalog(), 0, 'PARTIAL_BUDGET'),
                 (BrokenCatalog(), 1, 'CATALOG_FAILED ADMRUL_CATALOG_SHAPE'),
                 (Fake(), 0, 'COMPLETE')):
             with (self.subTest(reason=reason), fake_remote_ledger('ADMRUL_DAILY_CALLS'),

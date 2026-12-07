@@ -69,7 +69,7 @@ def skip_reason(collector, day, *, receipt=None, force=False,
         if collector == 'prec' and receipt.get('complete_on') == day.isoformat():
             return '오늘 요지·위원회·전문 수집 완료'
         if collector == 'extra' and day < date.fromisoformat(receipt.get('next_work_day', day.isoformat())):
-            return '오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음'
+            return '오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·재시도 없음'
         if collector in WEEKLY and released(collector, day):
             return '이번 KST 주에 게시된 수집본 있음'
     if collector in CEILINGS:
