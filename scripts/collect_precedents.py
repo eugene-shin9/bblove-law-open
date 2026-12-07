@@ -13,6 +13,7 @@ Outcomes (also written as `outcome=` / `complete=` step outputs):
 Only summary fields are stored (no full text), as in the original collector.
 """
 import argparse
+from datetime import date
 import json
 import os
 from pathlib import Path
@@ -351,11 +352,47 @@ def report_daily_pause():
     print(f'::notice::{message}')
 
 
+def report_reconcile(code, *, warning=False):
+    print(f'::warning::{code}' if warning else code)
+    if target := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(target, 'a', encoding='utf-8') as stream:
+            stream.write(f'\n- {code}\n')
+
+
+def reconciliation_plan(manifest, day, resume_summary):
+    previous = manifest.get('reconciliation', {})
+    incremental = manifest.get('incremental', {})
+    if not isinstance(previous, dict) or not isinstance(incremental, dict):
+        raise ValueError('RECONCILE_STATE_INVALID')
+    last = None
+    if 'date' in previous:
+        value = previous['date']
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{8}', value):
+            raise ValueError('RECONCILE_STATE_INVALID')
+        last = date.fromisoformat(value)
+        if last > day:
+            raise ValueError('RECONCILE_STATE_INVALID')
+    if not resume_summary and incremental.get('full_scan') and not incremental.get('reconciled'):
+        return True, None
+    if last is not None and last.isocalendar()[:2] == day.isocalendar()[:2]:
+        return False, None
+    if day.weekday() == 6:
+        return False, 'RECONCILE_WEEK_SKIPPED'
+    if day.weekday() not in (3, 4, 5):
+        return False, None
+    if resume_summary:
+        return False, 'RECONCILE_WAITING RESUME_SUMMARY'
+    if manifest_outcome(manifest) not in ('COMPLETE', 'PASS_DONE'):
+        return False, 'RECONCILE_WAITING SUMMARY_INCOMPLETE'
+    return True, 'RECONCILE_FIRST_START' if last is None else 'RECONCILE_WEEKLY_START'
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out', type=Path, default=Path('auto/precedent-collection'))
     ap.add_argument('--reconcile-only', action='store_true', help='full catalog listing only; details queued for the next run')
-    ap.add_argument('--weekly-reconcile', action='store_true', help='full listing when the previous reconciliation is at least seven days old')
+    ap.add_argument('--weekly-reconcile', action='store_true',
+                    help='start one full listing per KST week on Thursday through Saturday')
     ap.add_argument('--committee', action='store_true')
     ap.add_argument('--committee-out', type=Path, default=Path('auto/committee-collection'))
     ap.add_argument('--fulltext', action='store_true')
@@ -418,13 +455,20 @@ def main():
     extra = min(args.seconds, 15600) if args.fulltext else min(args.seconds, 16200) if args.committee else args.seconds
     deadline = started + extra
     reconcile = args.reconcile_only
-    if args.weekly_reconcile and not args.resume_summary and (args.out / 'manifest.json').exists():
-        from datetime import datetime
-        m = json.loads((args.out / 'manifest.json').read_text())
-        previous = m.get('reconciliation', {}).get('date')
-        due = bool(previous) and (datetime.strptime(today(), '%Y%m%d') - datetime.strptime(previous, '%Y%m%d')).days >= 7
-        reconcile = reconcile or (due and outcome(args.out) in ('COMPLETE', 'PASS_DONE'))
-        reconcile = reconcile or (m.get('incremental', {}).get('full_scan', False) and not m['incremental'].get('reconciled'))
+    path = args.out / 'manifest.json'
+    if args.weekly_reconcile:
+        try:
+            scheduled = os.environ.get('COLLECT_KST_DAY')
+            day = date.fromisoformat(scheduled) if scheduled else now().date()
+            m = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            automatic, notice = reconciliation_plan(m, day, args.resume_summary)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            report_reconcile('RECONCILE_STATE_INVALID')
+            write_outputs('FAILED')
+            return 1
+        if notice and not reconcile:
+            report_reconcile(notice, warning=notice == 'RECONCILE_WEEK_SKIPPED')
+        reconcile = reconcile or automatic
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as fh:
             fh.write(f'reconcile_mode={str(reconcile).lower()}\n')

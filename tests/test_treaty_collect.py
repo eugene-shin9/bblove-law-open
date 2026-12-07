@@ -10,7 +10,7 @@ from test_extra_collect import CREDENTIAL, Transport, detail, listing, law, raw_
 from bblove_extra_collect import collect
 from bblove_treaty_collect import (LANGUAGES, LENGTH_BINS, MAX_SHAPE_PATHS, MULTILATERAL_ROOT,
                                   QUERIES, ROOT, TreatyCheckpoint)
-from collect_extra import main, package, report, summaries, verify
+from collect_extra import main, next_work_day, package, report, summaries, verify
 from extra_release_resume import DISCARD_FILE, latest_release, restore
 
 
@@ -173,8 +173,8 @@ class TreatyTests(unittest.TestCase):
             for value in ('private payload value', 'private nested value', 'omitted value', 'unverified body'):
                 self.assertNotIn(value, text)
         after = SATURDAY + timedelta(days=1)
-        _, requests = self.run_collect([missing_identity], current=after)
-        self.assertEqual([request['chrClsCd'] for request in requests], [LANGUAGES['en']])
+        _, requests = self.run_collect([wrong, missing_identity], current=after)
+        self.assertEqual([request['chrClsCd'] for request in requests], list(LANGUAGES.values()))
         self.assertEqual(self.run_collect([], current=after), ('DETAILS_ATTEMPTED', []))
 
     def test_english_failures_are_daily_then_weekly_and_survive_release_restore(self):
@@ -218,6 +218,89 @@ class TreatyTests(unittest.TestCase):
         self.assertTrue(row['complete'])
         self.assertEqual(row['english_missing'], 0)
         self.assertEqual(row['en_failures'], [])
+
+    def test_korean_transport_failure_retries_next_day_and_round_trips(self):
+        sunday = SATURDAY + timedelta(days=1)
+        self.run_collect([*query_responses(['1']), extra.HTML_ERRORS[0], treaty('1', 'English'),
+                          listing('expc', []), listing('detc', [])])
+        cp = TreatyCheckpoint(self.out)
+        failure = {'status': 'FAILED', 'keys': [], 'reason': 'REQUEST_FAILED_AFTER_RETRIES',
+                   'consecutive': 1, 'last_attempt_kst': SATURDAY.date().isoformat(), 'weekly': False}
+        self.assertEqual(cp.outcomes('1')['ko'], failure)
+        self.assertEqual(next_work_day(self.out, SATURDAY.date()), sunday.date())
+        self.assertEqual(self.run_collect([]), ('DETAILS_ATTEMPTED', []))
+        self.assertEqual(cp.counts().keys(), {
+            'total', 'listed', 'received', 'failed', 'excluded', 'remaining', 'catalog_day',
+            'search_totals', 'search_progress', 'language_status', 'english_missing',
+            'korean_body_missing', 'unexpected_roots', 'unexpected_shapes', 'privacy_rules',
+            'fields', 'korean_body_lengths', 'en_failures',
+        })
+        dest = self.root / 'release'
+        package(self.out, dest, self.root / 'scan')
+        restored = self.root / 'restored'
+        self.assertEqual(restore(restored, dest, TAG, verify, summaries)['trty'], f'Release {TAG}')
+        self.assertEqual(TreatyCheckpoint(restored).outcomes('1')['ko'], failure)
+
+        summary, outputs = self.root / 'summary', self.root / 'outputs'
+        env = {'GITHUB_STEP_SUMMARY': str(summary), 'GITHUB_OUTPUT': str(outputs),
+               'COLLECT_KST_DAY': sunday.date().isoformat()}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(main(['check-work', '--out', str(restored)]), 0)
+            self.assertFalse(outputs.exists())
+            report(restored)
+        self.assertIn('TREATY_KO_FAILED REQUEST_FAILED_AFTER_RETRIES 1', summary.read_text())
+        _, requests = self.run_collect([treaty('1', '한글')], current=sunday, out=restored)
+        self.assertEqual([r['chrClsCd'] for r in requests], [LANGUAGES['ko']])
+        self.assertEqual(TreatyCheckpoint(restored).outcomes('1'), {})
+
+    def test_korean_failures_switch_to_weekly(self):
+        thursday = SATURDAY - timedelta(days=2)
+        invalid = {ROOT: {'조약내용': {}}}
+        self.run_collect([*query_responses(['1']), invalid, treaty('1', 'English'),
+                          listing('expc', []), listing('detc', [])], current=thursday)
+        self.run_collect([invalid], current=thursday + timedelta(days=1))
+        self.run_collect([*query_responses(['1']), invalid])
+        cp = TreatyCheckpoint(self.out)
+        self.assertEqual(cp.outcomes('1')['ko']['consecutive'], 3)
+        self.assertTrue(cp.outcomes('1')['ko']['weekly'])
+        retry = SATURDAY + timedelta(days=7)
+        self.assertEqual(next_work_day(self.out, SATURDAY.date()), retry.date())
+        self.assertEqual(self.run_collect([], current=retry - timedelta(days=1)), ('DETAILS_ATTEMPTED', []))
+        _, requests = self.run_collect([*query_responses(['1']), treaty('1', '한글')], current=retry)
+        self.assertEqual([r['chrClsCd'] for r in requests if 'chrClsCd' in r], [LANGUAGES['ko']])
+
+    def test_legacy_korean_failure_is_due_now_with_budget_and_privacy_preserved(self):
+        self.run_collect([*query_responses(['1']), {ROOT: {}}, treaty('1', 'English'),
+                          listing('expc', []), listing('detc', [])])
+        cp = TreatyCheckpoint(self.out)
+        legacy = {'status': 'FAILED', 'keys': []}
+        cp.record('1', 'ko', legacy)
+        sunday = SATURDAY + timedelta(days=1)
+        self.assertEqual(next_work_day(self.out, sunday.date()), sunday.date())
+        before = cp.errors_path.read_bytes()
+        self.assertEqual(self.run_collect([], limit=0, current=sunday), ('DAILY_CALL_CAP', []))
+        self.assertEqual(cp.errors_path.read_bytes(), before)
+        summary = self.root / 'summary'
+        with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}):
+            report(self.out)
+        self.assertIn('TREATY_KO_FAILED UNKNOWN 1', summary.read_text())
+        phone = '010' + '-1234-' + '5678'
+        _, requests = self.run_collect([treaty('1', phone)], current=sunday)
+        cp = TreatyCheckpoint(self.out)
+        self.assertEqual([r['chrClsCd'] for r in requests], [LANGUAGES['ko']])
+        self.assertEqual(cp.statuses('1'), {'ko': 'EXCLUDED', 'en': 'WITHHELD'})
+        self.assertFalse(cp.raw_path('1', 'en').exists())
+
+    def test_invalid_korean_retry_metadata_is_rejected(self):
+        self.run_collect([*query_responses(['1']), {ROOT: {}}, treaty('1', 'English'),
+                          listing('expc', []), listing('detc', [])])
+        cp = TreatyCheckpoint(self.out)
+        failure = cp.outcomes('1')['ko']
+        for bad in ({'reason': 'UNKNOWN_CODE'}, {'consecutive': 0}):
+            with self.subTest(bad=bad):
+                cp.record('1', 'ko', dict(failure, **bad))
+                with self.assertRaisesRegex(ValueError, '^TREATY_CHECKPOINT_RETRY_INVALID$'):
+                    TreatyCheckpoint(self.out)
 
     def test_legacy_multilateral_failures_retry_once_after_restore(self):
         self.run_collect([*query_responses(['1']), treaty('1', '한글'),

@@ -654,7 +654,9 @@ def only_budget(out):
 def collection_outcome(manifest):
     if manifest.get('catalog_failure'):
         reason = manifest['catalog_failure']
-        return reason in BUDGET_REASONS, f'CATALOG_FAILED {safe_reason(reason)}', None
+        if reason in BUDGET_REASONS:
+            return True, 'PARTIAL_BUDGET', None
+        return False, f'CATALOG_FAILED {safe_reason(reason)}', None
     reason, counts = partial_collection_outcome(manifest['documents'], ADMRUL_DOCUMENT_FAILURES)
     return reason == 'PARTIAL_BUDGET', 'COMPLETE' if manifest.get('status') == 'COMPLETE' else reason, counts
 

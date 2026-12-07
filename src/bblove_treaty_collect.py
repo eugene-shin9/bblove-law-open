@@ -62,14 +62,14 @@ def legacy_multilateral_failure(result):
             and 'paths' not in result)
 
 
-def english_retry_day(result):
+def detail_retry_day(result):
     if 'last_attempt_kst' not in result:
         return date.min  # A failure from an older checkpoint has no known attempt date.
     last = date.fromisoformat(result['last_attempt_kst'])
     return last + timedelta(days=7 if result.get('weekly', result['consecutive'] >= 3) else 1)
 
 
-def english_failure(exc, previous, day):
+def detail_failure(exc, previous, day):
     reason = 'TREATY_RECURSION_ERROR' if isinstance(exc, RecursionError) else str(exc)
     if reason not in DETAIL_REASONS:
         reason = 'TREATY_DETAIL_FAILED'
@@ -216,13 +216,13 @@ class TreatyCheckpoint:
                 paths = result.get('paths', [])
                 retry_fields = {'reason', 'consecutive', 'last_attempt_kst'}
                 if retry_fields.intersection(result) or 'weekly' in result:
-                    if (lang != 'en' or result['status'] != 'FAILED'
+                    if (lang not in LANGUAGES or result['status'] != 'FAILED'
                             or not retry_fields <= result.keys() or result['reason'] not in DETAIL_REASONS
                             or type(result.get('weekly', False)) is not bool
                             or type(result['consecutive']) is not int or result['consecutive'] < 1
                             or date.fromisoformat(result['last_attempt_kst']).isoformat() != result['last_attempt_kst']):
                         raise ValueError('TREATY_CHECKPOINT_RETRY_INVALID')
-                    english_retry_day(result)
+                    detail_retry_day(result)
                 if (lang not in LANGUAGES or result['status'] not in ('FAILED', 'EXCLUDED', 'WITHHELD')
                         or (result['status'] == 'WITHHELD' and not
                             any(x['status'] == 'EXCLUDED' for x in outcome['languages'].values()))
@@ -275,8 +275,8 @@ class TreatyCheckpoint:
             return day
         refresh = max(day, date.fromisoformat(self.active['day']) + timedelta(days=1))
         refresh += timedelta(days=(REFRESH_WEEKDAY - refresh.weekday()) % 7)
-        due = [english_retry_day(result) for sid in self.ids
-               if (result := self.outcomes(sid).get('en', {})).get('status') == 'FAILED']
+        due = [detail_retry_day(result) for sid in self.ids for result in self.outcomes(sid).values()
+               if result['status'] == 'FAILED']
         return max(day, min(refresh, *due)) if due else refresh
 
     def save_catalog(self):
@@ -388,9 +388,7 @@ class TreatyCheckpoint:
         for sid in sorted(self.ids, key=int):
             for lang, status in self.statuses(sid).items():
                 previous = self.outcomes(sid).get(lang, {})
-                english = lang == 'en' and status == 'FAILED'
-                legacy_retry = legacy_multilateral_failure(previous)
-                retry = english or legacy_retry
+                retry = status == 'FAILED'
                 if status != 'PENDING' and not retry:
                     continue
                 path = self.raw_path(sid, lang)
@@ -403,7 +401,7 @@ class TreatyCheckpoint:
                         self.clear_failure(sid, lang)
                     continue
                 day = now().date()
-                if english and day < english_retry_day(previous):
+                if retry and day < detail_retry_day(previous):
                     continue
                 failure = {'status': 'FAILED', 'keys': []}
                 try:
@@ -422,8 +420,7 @@ class TreatyCheckpoint:
                 except (ValueError, RecursionError) as exc:
                     if budget_reason(exc):
                         raise
-                    if lang == 'en':
-                        failure.update(english_failure(exc, previous, day))
+                    failure.update(detail_failure(exc, previous, day))
                     self.record(sid, lang, failure)
                     continue
                 if rules:
