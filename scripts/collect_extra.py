@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect, package and report the extra DRF catalogs."""
 import argparse
+from collections import Counter
 from json import dumps
 from datetime import datetime, timedelta
 import hashlib
@@ -20,8 +21,9 @@ from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
 from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
-from bblove_treaty_collect import RUN_ERRORS
-from extra_release_resume import collect_failure_reason, download_and_restore, write_resume_bundle
+from bblove_treaty_collect import DETAIL_REASONS, RUN_ERRORS
+from extra_release_resume import (NoValidRelease, collect_failure_reason, download_and_restore,
+                                  write_resume_bundle)
 
 
 def summaries(out):
@@ -229,6 +231,12 @@ def report(out):
             for lang, counts in row['language_status'].items():
                 stream.write(f"  - {lang} · 성공 {counts['SUCCESS']} · 실패 {counts['FAILED']} · "
                              f"개인정보 제외 {counts['EXCLUDED']} · 남은 {counts['PENDING']}\n")
+            cp = open_checkpoint(out, 'trty')
+            failed = Counter(result.get('reason') for sid in cp.ids
+                             if (result := cp.outcomes(sid).get('ko', {})).get('status') == 'FAILED')
+            for reason, count in sorted((reason if reason in DETAIL_REASONS else 'UNKNOWN', count)
+                                        for reason, count in failed.items()):
+                stream.write(f'  - TREATY_KO_FAILED {reason} {count}\n')
             for key, count in sorted(row['unexpected_roots'].items()):
                 stream.write(f"  - 다른 최상위 키 `{key}` · {count}\n")
             for rule, count in sorted(row['privacy_rules'].items()):
@@ -263,7 +271,7 @@ def main(argv=None):
             if next_work_day(args.out, day) > day:
                 write_outputs(skip='true')
                 with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
-                    stream.write('오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·영문 재시도 없음\n')
+                    stream.write('오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·재시도 없음\n')
         elif args.action == 'collect':
             run_collection(args.out, args.seconds, attempts)
         elif args.action == 'report':
@@ -278,7 +286,9 @@ def main(argv=None):
             SubprocessError, zipfile.BadZipFile) as exc:
         message = ('RESUME_SOURCE_INVALID' if args.action == 'resume' else
                    'EXTRA_' + args.action.upper().replace('-', '_') + '_FAILED')
-        if args.action == 'collect':
+        if isinstance(exc, NoValidRelease):
+            message = 'RESUME_NO_VALID_RELEASE'
+        elif args.action == 'collect':
             # Fixed order: trty list/detail, expc list/detail, detc list/detail.
             counts = [attempts.get(target, {}).get(kind, 0)
                       for target in TARGETS for kind in ('list', 'detail')]

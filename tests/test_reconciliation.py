@@ -1,11 +1,18 @@
 """Synthetic full-listing and bounded refresh regression tests; no external calls."""
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta
+import io
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from test_precedent_d1 import FakeClient, DATE, PREC
 from bblove_precedent_collect import collect, verify_cache
-from collect_precedents import run
+import collect_precedents as wrapper
+from collect_precedents import reconciliation_plan, run
 
 NEXT = '20261016'
 
@@ -16,6 +23,128 @@ def client(count=301):
     return FakeClient(count=count)
 
 class ReconciliationTests(unittest.TestCase):
+    def invoke_weekly(self, root, day, *flags, fake=None):
+        outputs, summary = root / 'outputs', root / 'summary'
+        outputs.write_text('')
+        summary.write_text('')
+        env = {'LAW_OC': 'fixture', 'COLLECT_KST_DAY': day, 'GITHUB_OUTPUT': str(outputs),
+               'GITHUB_STEP_SUMMARY': str(summary)}
+        argv = ['collect_precedents.py', '--out', str(root / 'cache'), '--weekly-reconcile', *flags]
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, 'argv', argv), \
+                patch.object(wrapper, 'now', return_value=datetime.fromisoformat(day)), \
+                patch.object(wrapper, 'today', return_value=day.replace('-', '')), \
+                patch.object(wrapper, 'collector_daily_calls', return_value=Mock(stopped=False)) as ledger, \
+                patch.object(wrapper, 'finish_daily_calls'), \
+                patch.object(wrapper, 'Client', return_value=fake) as client_factory, \
+                redirect_stdout(io.StringIO()) as stdout:
+            if fake is None:
+                with patch.object(wrapper, 'run', return_value='COMPLETE'):
+                    result = wrapper.main()
+                client_factory.assert_not_called()
+            else:
+                result = wrapper.main()
+        return result, outputs.read_text(), summary.read_text(), stdout.getvalue(), ledger.call_count
+
+    def test_weekly_start_window_and_notices(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cache = root / 'cache'
+            cache.mkdir()
+            path = cache / 'manifest.json'
+            baseline = {'status': 'COMPLETE', 'documents': [], 'catalogs': {'prec': {'complete': True}}}
+            for day, previous, changes, flags, expected, notice in (
+                ('2026-12-09', None, {}, (), False, None),
+                ('2026-12-10', None, {}, (), True, 'RECONCILE_FIRST_START'),
+                ('2026-12-10', None, {'stop_reason': 'TIME_BUDGET'}, (), False,
+                 'RECONCILE_WAITING SUMMARY_INCOMPLETE'),
+                ('2026-12-11', None, {}, ('--resume-summary', 'COMPLETE'), False,
+                 'RECONCILE_WAITING RESUME_SUMMARY'),
+                ('2026-12-11', None, {}, (), True, 'RECONCILE_FIRST_START'),
+                ('2026-12-10', '20261204', {}, (), True, 'RECONCILE_WEEKLY_START'),
+                ('2026-12-12', '20261211', {}, (), False, None),
+                ('2026-12-13', None, {}, (), False, 'RECONCILE_WEEK_SKIPPED'),
+                ('2026-12-13', '20261212', {}, (), False, None),
+            ):
+                with self.subTest(day=day, previous=previous, changes=changes, flags=flags):
+                    fixture = dict(baseline, **changes)
+                    if previous:
+                        fixture['reconciliation'] = {'date': previous}
+                    path.write_text(json.dumps(fixture))
+                    result, outputs, summary, log, _ = self.invoke_weekly(root, day, *flags)
+                    self.assertEqual(result, 0)
+                    self.assertIn(f'reconcile_mode={str(expected).lower()}\n', outputs)
+                    if notice:
+                        line = f'::warning::{notice}' if notice == 'RECONCILE_WEEK_SKIPPED' else notice
+                        self.assertIn(line, log.splitlines())
+                        self.assertIn(f'- {notice}', summary.splitlines())
+                    else:
+                        self.assertNotIn('RECONCILE_', log)
+
+    def test_weekly_start_does_not_drift_with_completion_day(self):
+        day = date(2026, 12, 7)
+        state = {'status': 'COMPLETE', 'documents': [], 'catalogs': {'prec': {'complete': True}}}
+        for start_weekday in (3, 4, 5, 3):
+            week = [day + timedelta(days=i) for i in range(7)]
+            for current in week[:start_weekday]:
+                snapshot = state if current.weekday() < 3 else dict(state, stop_reason='TIME_BUDGET')
+                self.assertFalse(reconciliation_plan(snapshot, current, None)[0])
+            self.assertTrue(reconciliation_plan(state, week[start_weekday], None)[0])
+            state['reconciliation'] = {'date': week[start_weekday + 1].strftime('%Y%m%d')}
+            for current in week[start_weekday + 1:]:
+                self.assertFalse(reconciliation_plan(state, current, None)[0])
+            day += timedelta(days=7)
+
+    def test_invalid_reconciliation_state_keeps_cache_and_does_not_open_ledger(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cache = root / 'cache'
+            cache.mkdir()
+            (cache / 'attempt.json').write_bytes(b'prior progress')
+            path = cache / 'manifest.json'
+            for invalid in ('{', '{"reconciliation":null}', '{"incremental":null}',
+                            '{"reconciliation":[]}', '{"incremental":[]}',
+                            '{"reconciliation":{"date":"2026-13-40"}}',
+                            '{"reconciliation":{"date":"20261340"}}',
+                            '{"reconciliation":{"date":"20261211"}}'):
+                with self.subTest(invalid=invalid):
+                    path.write_text(invalid)
+                    result, outputs, summary, log, ledger = self.invoke_weekly(root, '2026-12-10')
+                    self.assertEqual((result, ledger), (1, 0))
+                    self.assertEqual(log.splitlines(), ['RECONCILE_STATE_INVALID'])
+                    self.assertIn('RECONCILE_STATE_INVALID', summary)
+                    self.assertIn('outcome=FAILED\n', outputs)
+                    self.assertEqual(path.read_text(), invalid)
+                    self.assertEqual((cache / 'attempt.json').read_bytes(), b'prior progress')
+
+    def test_weekly_start_resumes_after_daily_cap(self):
+        class CappedClient(FakeClient):
+            def get(self, endpoint, params, **kwargs):
+                if self.calls == 2:
+                    raise ValueError('DAILY_CALL_CAP')
+                return super().get(endpoint, params, **kwargs)
+
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            out = root / 'cache'
+            collect(client(), out, DATE)
+            thursday = CappedClient(count=301)
+            result, outputs, _, log, _ = self.invoke_weekly(root, '2026-12-10', fake=thursday)
+            self.assertEqual(result, 0)
+            self.assertIn('outcome=PAUSED\n', outputs)
+            self.assertIn('RECONCILE_FIRST_START', log.splitlines())
+            self.assertTrue(manifest(out)['incremental']['full_scan'])
+            self.assertEqual(manifest(out)['catalogs']['prec']['increments'][-1]['next_page'], 3)
+
+            friday = client()
+            result, outputs, _, log, _ = self.invoke_weekly(root, '2026-12-11', fake=friday)
+            self.assertEqual(result, 0)
+            self.assertIn('reconcile_mode=true\n', outputs)
+            self.assertIn('outcome=RECONCILED\n', outputs)
+            self.assertNotIn('RECONCILE_FIRST_START', log)
+            self.assertEqual(manifest(out)['reconciliation']['date'], '20261211')
+            self.assertEqual((thursday.details, friday.details), (0, 0))
+            verify_cache(out, manifest(out))
+
     def test_new_id_after_overlap_resets_streak(self):
         with tempfile.TemporaryDirectory() as t:
             out = Path(t)
