@@ -1,5 +1,6 @@
 """Offline fulltext delta contract. No source text is logged or retained in metadata."""
 from copy import deepcopy
+from datetime import date as calendar_date
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ from bblove_v107_pilot import check_date
 KIND = 'precedent-fulltext-raw'
 TAG_PATTERN = r'prec-fulltext-[0-9]{8}-r[0-9]+-a[0-9]+'
 MAX_ATTEMPTS = 3
+FAILED_RETRY_DAYS = 30
 
 
 def new_manifest(date):
@@ -57,23 +59,29 @@ def gate(value, credential=''):
 
 
 def queue(entries, manifest, date):
-    from datetime import datetime
-    fresh, failed, old = [], [], []
+    day = calendar_date.fromisoformat(date)
+    fresh, failed, retry, old = [], [], [], []
     for entry in entries:
         meta = manifest['documents'].get(entry['id'], {})
         status = meta.get('status')
         if status == 'FAILED':
             if meta.get('attempts', 0) < MAX_ATTEMPTS:
                 failed.append(entry)
+            elif (day - calendar_date.fromisoformat(meta['checked_date'])).days >= FAILED_RETRY_DAYS:
+                retry.append(entry)
         elif status in ('PUBLISHED', 'EXCLUDED'):
             # Exclusions also wait for recheck instead of looping on every small delta.
-            age = (datetime.strptime(date, '%Y%m%d') - datetime.strptime(meta['checked_date'], '%Y%m%d')).days
+            age = (day - calendar_date.fromisoformat(meta['checked_date'])).days
             if age >= 180:
                 old.append(entry)
         else:
             fresh.append(entry)
-    old.sort(key=lambda e: manifest['documents'][e['id']]['checked_date'])
-    return fresh + failed + old
+    def checked_date(entry):
+        return manifest['documents'][entry['id']]['checked_date']
+
+    retry.sort(key=checked_date)
+    old.sort(key=checked_date)
+    return fresh + failed + retry + old
 
 
 def delta_manifest(manifest, changed, withdrawn, total, excluded):

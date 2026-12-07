@@ -9,7 +9,7 @@ sys.path[:0]=[str(Path(__file__).parents[1]/'src'),str(Path(__file__).parents[1]
 from test_precedent_d1 import FakeClient, DATE, PREC
 from bblove_precedent_collect import (fulltext_object,store_fulltext,collect_fulltext,collect,
                                      CollectionPaused,summary_bytes,fulltext_usage)
-from bblove_fulltext_delta import new_manifest,gate,queue,verify_delta,committed_snapshot
+from bblove_fulltext_delta import new_manifest,gate,queue,validate_manifest,verify_delta,committed_snapshot
 from bblove_law_all import save
 from bblove_storage import digest
 from fulltext_release import prepare,finalize,recover
@@ -60,11 +60,23 @@ class FulltextTests(unittest.TestCase):
         m=new_manifest('20261103');entries=[{'id':str(i)} for i in range(1,7)]
         m['documents']={'1':{'status':'FAILED','attempts':1,'checked_date':'20261102'},
                         '2':{'status':'PUBLISHED','checked_date':'20250101'},
-                        '3':{'status':'STAGED'},'4':{'status':'FAILED','attempts':3},
+                        '3':{'status':'STAGED'},'4':{'status':'FAILED','attempts':3,'checked_date':'20261005'},
                         '5':{'status':'PUBLISHED','checked_date':'20260101'}}
         self.assertEqual([e['id'] for e in queue(entries,m,'20261103')],['3','6','1','2','5'])
 
-    def run_collection(self,root,bodies=None,count=5,clock=lambda:0,deadline=10000):
+    def test_exhausted_queue_starts_at_30_days_in_oldest_first_order(self):
+        manifest = new_manifest('20261104')
+        manifest['documents'] = {
+            '1': {'status': 'FAILED', 'attempts': 3, 'checked_date': '20261005'},
+            '2': {'status': 'FAILED', 'attempts': 4, 'checked_date': '20261004'},
+            '3': {'status': 'FAILED', 'attempts': 2, 'checked_date': '20261102'},
+            '4': {'status': 'EXCLUDED', 'checked_date': '20250101'},
+        }
+        entries = [{'id': str(i)} for i in range(1, 6)]
+        self.assertEqual([e['id'] for e in queue(entries, manifest, '20261103')], ['5', '3', '2', '4'])
+        self.assertEqual([e['id'] for e in queue(entries, manifest, '20261104')], ['5', '3', '2', '1', '4'])
+
+    def run_collection(self,root,bodies=None,count=5,clock=lambda:0,deadline=10000,day=DATE):
         summary=root/'summary';out=root/'cache'
         if not (summary/'manifest.json').exists():collect(FakeClient(count=count),summary,DATE)
         calls=[]
@@ -76,8 +88,46 @@ class FulltextTests(unittest.TestCase):
                 if body is None:raise ValueError('synthetic failure')
                 detail['판례내용']=body
                 return {'PrecService':detail},json.dumps({'PrecService':detail}).encode()
-        state=collect_fulltext(lambda seconds:FullClient(count=count),summary,out,deadline,DATE,clock=clock)
+        state=collect_fulltext(lambda seconds:FullClient(count=count),summary,out,deadline,day,clock=clock)
         return state,calls,out,root/'fulltext-delta/fulltext-delta'
+
+    def test_exhausted_retry_failure_and_success_survive_packaging(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            _, _, out, stage = self.run_collection(root, {'1': None}, count=3)
+            checkpoint = out / 'fulltext-manifest.json'
+            first_tag = prepare(stage, checkpoint, root / 'first', '1', '1')
+            self.assertEqual(finalize(checkpoint, stage, 'success', 2, 'INCOMPLETE', first_tag), 'PUBLISHED')
+            initial = json.loads(checkpoint.read_text())
+            initial['documents']['1']['attempts'] = 3
+            initial['documents']['2'].update(status='FAILED', attempts=3)
+            del initial['documents']['3']
+            save(checkpoint, initial)
+
+            retry_day = '20261114'
+            state, calls, _, stage = self.run_collection(root, {'1': None}, count=3, day=retry_day)
+            self.assertEqual((state, calls), ('INCOMPLETE', ['3', '1', '2']))
+            retried = validate_manifest(json.loads(checkpoint.read_text()))
+            self.assertEqual(retried['documents']['1']['attempts'], 4)
+            self.assertEqual(retried['documents']['1']['checked_date'], retry_day)
+            self.assertFalse(queue([{'id': '1'}], retried, '20261115'))
+            self.assertEqual((retried['documents']['2']['status'], retried['documents']['2']['attempts']),
+                             ('PUBLISHED', 0))
+            self.assertEqual(retried['documents']['2']['release'], first_tag)
+            tag = prepare(stage, checkpoint, root / 'second', '2', '1')
+            delta = verify_delta(stage)
+            self.assertEqual(set(delta['documents']), {'3'})
+            snapshot = committed_snapshot(retried, delta, tag)
+            self.assertEqual(snapshot['documents']['1']['attempts'], 4)
+            self.assertEqual(finalize(checkpoint, stage, 'success', 1, state, tag), 'PUBLISHED')
+
+            state, calls, _, stage = self.run_collection(root, count=3, day='20261214')
+            self.assertEqual((state, calls), ('COMPLETE', ['1']))
+            recovered = json.loads(checkpoint.read_text())['documents']['1']
+            self.assertEqual((recovered['status'], recovered['attempts']), ('STAGED', 0))
+            tag = prepare(stage, checkpoint, root / 'third', '3', '1')
+            self.assertEqual(finalize(checkpoint, stage, 'success', 1, state, tag), 'PUBLISHED')
+            self.assertEqual(json.loads(checkpoint.read_text())['documents']['1']['status'], 'PUBLISHED')
 
     def test_finalize_recovery_and_resume_without_bodies(self):
         with tempfile.TemporaryDirectory() as t:

@@ -3,7 +3,9 @@ import io
 import json
 import os
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 from pathlib import Path
+from subprocess import CalledProcessError, TimeoutExpired
 import sys
 import tempfile
 import unittest
@@ -491,6 +493,105 @@ class Extra(unittest.TestCase):
                 restore(local, dest, 'fixture', verify, summaries)
             self.assertEqual(summaries(local)['expc']['received'], 1)
             self.assertEqual(json.loads(receipt.read_bytes()), {'expc': {'sha': 'b' * 40, 'count': 3001}})
+
+    def test_resume_passes_only_validated_local_data_after_rejecting_latest_release(self):
+        dest = self.make_discard_release()
+        assets = {path.name: path.read_bytes() for path in dest.iterdir()}
+        tag = 'extra-20261206-r2-a1-partial'
+        older = 'extra-20261205-r1-a1-partial'
+        summary, outputs = self.root / 'summary', self.root / 'outputs'
+        sha = 'a' * 40
+        expected_rows = summaries(self.out)
+
+        def snapshot(local):
+            return {p.relative_to(local).as_posix(): p.read_bytes() for p in local.rglob('*') if p.is_file()}
+
+        for case, local_state, outcome, diagnostic in (
+            ('valid', 'healthy', 0, None),
+            ('checksum', 'healthy', 0, 'EXTRA_RELEASE_CHECKSUM_INVALID'),
+            ('missing-key', 'healthy', 0, 'RELEASE_VERIFY_FAILED'),
+            ('missing-asset', 'healthy', 0, 'RELEASE_VERIFY_FAILED'),
+            ('bad-zip', 'healthy', 0, 'RELEASE_VERIFY_FAILED'),
+            ('summary', 'healthy', 0, 'EXTRA_RESUME_STATE_INVALID'),
+            ('checksum', 'broken-catalog', 1, 'RESUME_NO_VALID_RELEASE'),
+            ('checksum', 'broken-raw', 1, 'RESUME_NO_VALID_RELEASE'),
+            ('checksum', 'empty', 1, 'RESUME_NO_VALID_RELEASE'),
+            ('download-error', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
+            ('download-timeout', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
+            ('missing-manifest', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
+            ('stage-io', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
+            ('valid', 'discarded-once', 1, 'RESUME_SOURCE_INVALID'),
+        ):
+            with self.subTest(case=case, local=local_state):
+                local = self.root / f'{case}-{local_state}'
+                if local_state == 'empty':
+                    local.mkdir()
+                else:
+                    restore(local, dest, tag, verify, summaries)
+                    law.save(local / 'published.json', expected_rows)
+                    law.save(local / 'daily-calls-extra.json', {'fixture': 1})
+                if local_state in ('broken-catalog', 'discarded-once'):
+                    (local / 'expc/catalog.json').write_bytes(b'{')
+                if local_state == 'broken-raw':
+                    (local / 'expc/raw/01.json').write_bytes(b'{')
+                if local_state == 'discarded-once':
+                    law.save(local / DISCARD_FILE, {'expc': {'sha': sha, 'count': 1}})
+                before = snapshot(local)
+                summary.write_text('')
+                outputs.write_text('')
+                files = dict(assets)
+                row = json.loads(files['manifest.json'])
+                if case == 'checksum':
+                    files['expc.zip'] = b'bad checksum'
+                elif case == 'missing-key':
+                    del row['targets']['expc']['received']
+                elif case == 'missing-asset':
+                    del files['expc.zip']
+                elif case == 'bad-zip':
+                    files['resume.zip'] = b'bad zip'
+                    row['resume']['sha256'] = sha256(files['resume.zip']).hexdigest()
+                elif case == 'summary':
+                    row['targets']['expc']['list_date_invalid'] += 1
+                files['manifest.json'] = raw_bytes(row)
+                if case == 'missing-manifest':
+                    del files['manifest.json']
+                calls = []
+
+                def gh(args):
+                    calls.append(args)
+                    if args[0] == 'api':
+                        return f'{tag}\t2026-12-06T00:00:00Z\n{older}\t2026-12-05T00:00:00Z'
+                    if case == 'download-error':
+                        raise CalledProcessError(1, 'gh')
+                    if case == 'download-timeout':
+                        raise TimeoutExpired('gh', 900)
+                    stage = Path(args[args.index('--dir') + 1])
+                    for name, data in files.items():
+                        law.write_raw(stage / name, data)
+
+                stage_io = (patch('extra_release_resume.read_state', side_effect=PermissionError('fixture'))
+                            if case == 'stage-io' else nullcontext())
+                env = {'GITHUB_SHA': sha, 'GITHUB_REPOSITORY': 'fixture/offline',
+                       'GITHUB_STEP_SUMMARY': str(summary), 'GITHUB_OUTPUT': str(outputs)}
+                with patch.dict(os.environ, env, clear=True), patch('extra_release_resume.gh', side_effect=gh), \
+                        stage_io, redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(main(['resume', '--out', str(local)]), outcome)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1][:3], ['release', 'download', tag])
+                if outcome == 0 and diagnostic:
+                    rejected = f'EXTRA_RELEASE_REJECTED {tag} {diagnostic}'
+                    self.assertEqual(log.getvalue().splitlines(), [rejected, '::warning::EXTRA_RESUME_LOCAL_ONLY'])
+                    self.assertIn(rejected, summary.read_text())
+                    self.assertIn('EXTRA_RESUME_LOCAL_ONLY', summary.read_text())
+                    self.assertEqual(outputs.read_text(), 'resume_source=local\n')
+                    del before['published.json']
+                else:
+                    self.assertEqual(log.getvalue().splitlines(), [diagnostic] if diagnostic else [])
+                    self.assertEqual(outputs.read_text(), '')
+                self.assertEqual(snapshot(local), before)
+                if case == 'checksum' and outcome == 0:
+                    repackaged = package(local, self.root / 'repackaged', self.root / 'repackaged-scan')
+                    self.assertEqual(repackaged['targets']['expc']['received'], expected_rows['expc']['received'])
 
     def test_resume_cannot_discard_targets_missing_from_release_or_halted(self):
         self.run_collect([listing('expc', ['01']), detail('expc', '01', extras='user@example.invalid'),
