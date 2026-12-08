@@ -155,9 +155,14 @@ jobs:
         if: steps.schedule.outputs.run == 'true' && always()
         env:
           EXIT_REASON: ${{ steps.collect.outputs.exit_reason }}
+          KINDS_OBSERVED: ${{ steps.collect.outputs.kinds_observed }}
+          KINDS_MAPPED: ${{ steps.collect.outputs.kinds_mapped }}
         run: |
-          python3 - <<'PY'
-          import json, collections, os, pathlib, re
+          python3 -I - <<'PY'
+          import json, collections, os, pathlib, re, sys
+          sys.path.insert(0, str(pathlib.Path(os.environ['GITHUB_WORKSPACE']) / 'src'))
+          from bblove_admrul import kind_label, org_label
+
           p = pathlib.Path('auto/admrul/manifest.json')
           m = json.loads(p.read_text()) if p.exists() else {}
           docs = m.get('documents', [])
@@ -184,43 +189,35 @@ jobs:
           code = lambda v: v if isinstance(v, str) and re.fullmatch(r'[A-Z_]{1,40}', v) else 'UNKNOWN'
           line = f"date={m.get('date')} status={m.get('status')} docs={len(docs)} counts={st} attempt={att.get('status')}/{code(att.get('reason'))}{error} org_observed={json.dumps(m.get('org_observed'), ensure_ascii=False)} excluded={len(m.get('excluded', []))} not_yet_effective={len(pend)} current_edition_listed={paired} previous_edition_dropped={dropped} history_class={json.dumps(hist, ensure_ascii=False)}"
           # 범위: 부처별 문서 수와 제외 사유별 건수(숫자·부처명·사유 코드만).
-          org = lambda v: v if isinstance(v, str) and re.fullmatch(r'[가-힣]{2,20}', v) else '기타'
           scope = m.get('scope') if isinstance(m.get('scope'), str) and re.fullmatch(r'[a-z0-9+-]{1,40}', m.get('scope')) else None
-          by_org = dict(sorted(collections.Counter(org(d['row'].get('소관부처명') if isinstance(d.get('row'), dict) else None) for d in docs if isinstance(d, dict)).items()))
+          by_org = dict(sorted(collections.Counter(org_label(d['row'].get('소관부처명') if isinstance(d.get('row'), dict) else None) for d in docs if isinstance(d, dict)).items()))
           excluded = m.get('excluded', [])
           by_reason = dict(sorted(collections.Counter(code(e.get('reason')) for e in excluded if isinstance(e, dict)).items()))
           scope_line = f"scope={scope} docs_by_org={json.dumps(by_org, ensure_ascii=False)} excluded_by_reason={json.dumps(by_reason)}"
-
-          def kind_label(value):
-              if not isinstance(value, str):
-                  return '그 밖'
-              if re.fullmatch(r'[가-힣]{1,10}', value):
-                  return value
-              if re.fullmatch(r'[0-9]+', value):
-                  return '숫자'
-              if re.fullmatch(r'[A-Za-z0-9]+', value):
-                  return '영문숫자'
-              if re.fullmatch(r'[가-힣]+(?:\s+[가-힣]+)+', value):
-                  return '빈칸 든 한글'
-              if re.fullmatch(r'[가-힣]{11,}', value):
-                  return '한글 11자 이상'
-              return '그 밖'
 
           kinds_by_org = collections.defaultdict(collections.Counter)
           for entry in docs + excluded:
               row = entry.get('row') if isinstance(entry, dict) else None
               if isinstance(row, dict):
-                  kinds_by_org[org(row.get('소관부처명'))][kind_label(row.get('행정규칙종류'))] += 1
-          kinds_line = f"kinds_observed={json.dumps(kinds_by_org, ensure_ascii=False, sort_keys=True)}"
+                  kinds_by_org[org_label(row.get('소관부처명'))][kind_label(row.get('행정규칙종류'))] += 1
+          # The collect step emits single-line JSON containing sanitized labels and counts.
+          kinds_lines = [
+              f"kinds_observed={os.environ.get('KINDS_OBSERVED') or '{}'}",
+              f"kinds_normalized={json.dumps(kinds_by_org, ensure_ascii=False, sort_keys=True)}",
+              f"kinds_mapped={os.environ.get('KINDS_MAPPED') or '{}'}",
+          ]
           print(f"::notice title=admrul::{line}")
           print(f"::notice title=admrul 범위::{scope_line}")
-          print(f"::notice title=admrul 종류::{kinds_line}")
+          for kinds_line in kinds_lines:
+              print(f"::notice title=admrul 종류::{kinds_line}")
           if titles:
               print(f"::notice title=admrul 시행 전 제외::{'; '.join(titles)}")
           summary = os.environ.get('GITHUB_STEP_SUMMARY')
           if summary:
               with open(summary, 'a', encoding='utf-8') as f:
-                  f.write(f"### 행정규칙 수집\n\n`{line}`\n\n`{scope_line}`\n\n`{kinds_line}`\n")
+                  f.write(f"### 행정규칙 수집\n\n`{line}`\n\n`{scope_line}`\n")
+                  for kinds_line in kinds_lines:
+                      f.write(f"\n`{kinds_line}`\n")
                   if exit_reason := os.environ.get('EXIT_REASON'):
                       f.write(f"\n- 끝난 이유: {exit_reason}\n")
                   if titles:
