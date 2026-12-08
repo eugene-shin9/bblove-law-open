@@ -4,6 +4,7 @@ The guide documents fields, not the JSON envelope. Unknown envelopes/content
 fail closed. Nothing in this module contacts DRF except the collect command.
 """
 import argparse
+from collections import Counter, defaultdict
 from copy import deepcopy
 import hashlib
 from html.parser import HTMLParser
@@ -20,7 +21,7 @@ import unicodedata
 from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
                             collection_complete, collector_daily_calls, finish_daily_calls,
                             partial_collection_outcome, report_collection_exit, safe_reason,
-                            save, stamp, today)
+                            save, stamp, today, write_outputs)
 from bblove_quality import credential_markers
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import PilotBlocked
@@ -56,6 +57,17 @@ def public_names(names):
     """Ministry names only (Hangul, short) for progress reports; nothing else is echoed."""
     return sorted(n for n in set(names) if re.fullmatch(r'[가-힣]{2,20}', n))[:20]
 KINDS = {'훈령', '예규', '고시'}
+KIND_ALIASES = {
+    ('국세청', '국세청훈령'): '훈령',
+    ('국세청', '국세청예규'): '예규',
+    ('국세청', '국세청고시'): '고시',
+    ('재정경제부', '재정경제부훈령'): '훈령',
+    ('재정경제부', '재정경제부예규'): '예규',
+    ('재정경제부', '재정경제부고시'): '고시',
+    ('재정경제부', '기획재정부훈령'): '훈령',
+    ('재정경제부', '기획재정부예규'): '예규',
+    ('재정경제부', '기획재정부고시'): '고시',
+}
 KEYWORDS = ('세', '조세', '국세', '조사', '징수', '체납', '부가', '소득', '법인', '상속', '증여',
             # Tax rules of 재정경제부 whose titles carry none of the words above. Short
             # words are avoided ('인지' would also match '확인지침').
@@ -102,7 +114,9 @@ def duplicate_kind(group):
     if pending == 0:
         # No rule picks one of two in-force editions; that needs a design decision.
         return 'effective_effective'
-    if any(a[n] != b[n] for n in ('소관부처명', '행정규칙종류')):
+    if a['소관부처명'] != b['소관부처명']:
+        return 'pending_effective_mismatch'
+    if a['행정규칙종류'] != b['행정규칙종류'] and not (exclusion(a) and exclusion(b)):
         return 'pending_effective_mismatch'
     return None
 
@@ -143,6 +157,10 @@ def metadata(row):
     if not isinstance(row, dict) or any(not text(row, n) for n in names):
         raise ValueError('ADMRUL_METADATA_MISSING')
     result = {n: text(row, n) for n in names}
+    received_kind = row['행정규칙종류']
+    if isinstance(received_kind, str):
+        alias = (current_org(result['소관부처명']), received_kind)
+        result['행정규칙종류'] = KIND_ALIASES.get(alias, result['행정규칙종류'])
     for n in names[:2]:
         if not re.fullmatch(r'[0-9]{1,20}', result[n]):
             raise ValueError('ADMRUL_ID_INVALID')
@@ -196,7 +214,27 @@ def exclusion(row):
     return None
 
 
-def parse_page(doc, org, page, date):
+def org_label(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[가-힣]{2,20}', value) else '기타'
+
+
+def kind_label(value):
+    if not isinstance(value, str):
+        return '그 밖'
+    if re.fullmatch(r'[가-힣]{1,15}', value):
+        return value
+    if re.fullmatch(r'[0-9]+', value):
+        return '숫자'
+    if re.fullmatch(r'[A-Za-z0-9]+', value):
+        return '영문숫자'
+    if re.fullmatch(r'[가-힣]+(?:\s+[가-힣]+)+', value):
+        return '빈칸 든 한글'
+    if re.fullmatch(r'[가-힣]{16,}', value):
+        return '한글 16자 이상'
+    return '그 밖'
+
+
+def parse_page(doc, org, page, date, kind_counts=None):
     root = doc.get('AdmRulSearch') if isinstance(doc, dict) else None
     if not isinstance(root, dict) or not re.fullmatch(r'\d+', text(root, 'totalCnt')):
         raise ValueError('ADMRUL_CATALOG_SHAPE')
@@ -209,7 +247,14 @@ def parse_page(doc, org, page, date):
         raise ValueError('ADMRUL_CATALOG_ROWS')
     checked = []
     for r in rows:
+        if kind_counts is not None and isinstance(r, dict):
+            observed = kind_counts['kinds_observed'][org_label(r.get('소관부처명'))]
+            observed[kind_label(r.get('행정규칙종류'))] += 1
         item, pending = catalog_row(r, date)
+        if kind_counts is not None:
+            original, normalized = text(r, '행정규칙종류'), item['행정규칙종류']
+            if original != normalized:
+                kind_counts['kinds_mapped'][f'{kind_label(original)}→{normalized}'] += 1
         # The org-code filter also returns the ministry's sub-agencies (e.g. 국세상담센터 under 국세청).
         # Those rows are kept for exclusion() to list transparently; the detail's 소관부처코드 is
         # checked against the requested code in validate_raw, so a wrong code never publishes.
@@ -224,7 +269,7 @@ def parse_page(doc, org, page, date):
     return checked, count
 
 
-def catalog(client, out, date):
+def catalog(client, out, date, kind_counts=None):
     """Replay sanitized selection pages; only detail bytes are law originals."""
     checkpoint = out / 'catalog.json'
     cached = strict_json(checkpoint.read_bytes()) if checkpoint.exists() else {}
@@ -243,7 +288,7 @@ def catalog(client, out, date):
                 clean, _ = sanitized(doc, getattr(client, 'credential', ''))
                 raw = encode(clean)  # selection evidence; never claimed as an original
             doc = safe_raw(raw, getattr(client, 'credential', ''))
-            batch, count = parse_page(doc, org, page, date)
+            batch, count = parse_page(doc, org, page, date, kind_counts)
             # Apply to fresh and cached pages before accepting either ministry.
             # A retired/wrong code must not publish the other ministry alone.
             if count < 10:
@@ -555,7 +600,7 @@ def scope_failure(count, previous_count):
     return None
 
 
-def collect(client, out, date):
+def collect(client, out, date, kind_counts=None):
     out = Path(out)
     check_date(date, 'collection date')
     path = out / 'manifest.json'
@@ -569,7 +614,7 @@ def collect(client, out, date):
     manifest = {'schema': 2, 'policy': POLICY, 'scope': SCOPE, 'date': date, 'status': 'INCOMPLETE',
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
     try:
-        rows = catalog(client, out, date)
+        rows = catalog(client, out, date, kind_counts)
     except DailyLedgerError:
         raise
     except Exception as exc:
@@ -762,7 +807,8 @@ def verify(root, merge_meta=False):
     for group, e in index['documents'].items():
         row = checked_row(dict(zip(('행정규칙ID','행정규칙일련번호','행정규칙명','행정규칙종류','소관부처명','발령일자','시행일자'),
             (e['id'],e['mst'],e['t'],e['kc'],e['org'],e['pub'].replace('-',''),e['eff'].replace('-','')))), index['date'].replace('-',''))
-        if exclusion(row) or e['id'] in ids or e['mst'] in msts or e['collected'] != index['date']:
+        if (e['kc'] not in KINDS or row['행정규칙종류'] != e['kc'] or exclusion(row)
+                or e['id'] in ids or e['mst'] in msts or e['collected'] != index['date']):
             raise ValueError('ADMRUL_ASSET_METADATA')
         if group != f"{e['t']} ({e['org']} {e['kc']} {e['id']})":
             raise ValueError('ADMRUL_GROUP_INVALID')
@@ -831,8 +877,13 @@ def main():
                 report_collection_exit('ADMRUL_EXIT', False, 'CREDENTIAL_MISSING')
                 return 1
             daily = collector_daily_calls(args.out, 'admrul', admrul_daily_ceiling, 'ADMRUL_DAILY_CALLS')
-            complete = collect(Client(credential, seconds=args.seconds, daily=daily), args.out, today())
-            finish_daily_calls(daily)
+            kind_counts = {'kinds_observed': defaultdict(Counter), 'kinds_mapped': Counter()}
+            try:
+                complete = collect(Client(credential, seconds=args.seconds, daily=daily), args.out, today(), kind_counts)
+                finish_daily_calls(daily)
+            finally:
+                # Only sanitized labels and counts go to the progress step, even on failure.
+                write_outputs(**{k: json.dumps(v, ensure_ascii=False, sort_keys=True) for k, v in kind_counts.items()})
             manifest = strict_json((args.out / 'manifest.json').read_bytes())
             budget_only, reason, counts = collection_outcome(manifest, last_complete_count(args.out))
             print('ADMRUL_COMPLETE' if complete else 'ADMRUL_INCOMPLETE')

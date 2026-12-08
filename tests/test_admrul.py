@@ -1,5 +1,7 @@
 """Synthetic admrul contracts. No DRF calls, deployments or real credentials."""
+from collections import Counter
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -134,6 +136,99 @@ class AdminRules(unittest.TestCase):
         meta(self.dest)
         A.verify(self.dest,merge_meta=True)
         return stats
+
+    def test_observed_prefixes_preserve_scope_and_exclusion_reasons(self):
+        # The December 8 list quantities, with representative titles held constant.
+        cases = [
+            ('국세청', '고시', '국세청고시', 93),
+            ('국세청', '훈령', '국세청훈령', 108),
+            ('재정경제부', '고시', '기획재정부고시', 27),
+            ('재정경제부', '고시', '재정경제부고시', 71),
+            ('재정경제부', '훈령', '기획재정부훈령', 2),
+            ('재정경제부', '훈령', '재정경제부훈령', 104),
+            ('재정경제부', '예규', '기획재정부예규', 13),
+            ('재정경제부', '예규', '재정경제부예규', 18),
+            ('재정경제부', '계약예규', '기획재정부계약예규', 2),
+            ('재정경제부', '계약예규', '재정경제부계약예규', 15),
+            ('재정경제부', '공고', '기획재정부공고', 28),
+            ('재정경제부', '지침', '기획재정부지침', 1),
+            ('재정경제부', '지침', '재정경제부지침', 7),
+            ('재정경제부', '대통령훈령', '기획재정부대통령훈령', 4),
+            ('재정경제부', '국무총리훈령', '기획재정부국무총리훈령', 4),
+            ('재정경제부', '기타', '기획재정부기타', 1),
+            ('국세상담센터', '훈령', '국세상담센터훈령', 1),
+            ('재정경재부', '대통령훈령', '기획재정부대통령훈령', 1),
+            ('무역위원회', '고시', '무역위원회고시', 1),
+            ('무역위원회', '예규', '무역위원회예규', 1),
+            ('기타', '그 밖', '그 밖', 2),
+        ]
+        counts = Counter()
+        for org, previous, observed, count in cases:
+            with self.subTest(org=org, observed=observed):
+                before = A.exclusion(A.metadata(row(org=org, kind=previous)))
+                after = A.exclusion(A.metadata(row(org=org, kind=observed)))
+                self.assertEqual(after, before)
+                if org == '재정경제부' and previous not in A.KINDS:
+                    self.assertEqual(after, 'OUTSIDE_KINDS')
+                    self.assertEqual(A.metadata(row(org=org, kind=observed))['행정규칙종류'], observed)
+                counts[after] += count
+        self.assertEqual(counts, {None: 436, 'OUTSIDE_KINDS': 62, 'OUTSIDE_ORGANIZATIONS': 6})
+
+    def test_prefix_mapping_is_exact_and_uses_current_ministry(self):
+        for org, observed, expected in (
+            ('국세청', '국세청예규', '예규'),
+            ('기획재정부', '기획재정부고시', '고시'),
+            ('기획재정부', '재정경제부고시', '고시'),
+        ):
+            actual = A.metadata(row(org=org, kind=observed))
+            self.assertEqual(actual['행정규칙종류'], expected)
+            self.assertIsNone(A.exclusion(actual))
+        for org, kind in (('국세청', '재정경제부훈령'), ('국세청', '국세청계약예규'),
+                          ('국세청', '국세청 훈령'), ('국세청', ' 국세청훈령 '),
+                          ('재정경제부', '국세청훈령')):
+            with self.subTest(org=org, kind=kind):
+                actual = A.metadata(row(org=org, kind=kind))
+                self.assertEqual(actual['행정규칙종류'], kind.strip())
+                self.assertEqual(A.exclusion(actual), 'OUTSIDE_KINDS')
+
+    def test_prefixed_list_accepts_both_detail_forms_and_reuses_old_original(self):
+        original = row()
+        prefixed = dict(original, 행정규칙종류='국세청훈령')
+        self.collected(Fake([original]))
+        prefixed_client = Fake([prefixed])
+        self.assertTrue(A.collect(prefixed_client, self.raw, LATER))
+        self.assertTrue(all(endpoint == 'lawSearch.do' for endpoint, _, _ in prefixed_client.requests))
+        for detail_row in (original, prefixed):
+            with self.subTest(detail_kind=detail_row['행정규칙종류']):
+                shutil.rmtree(self.raw)
+                mst = original['행정규칙일련번호']
+                response = detail(detail_row)
+                _, manifest = self.collected(Fake([prefixed], {mst: response}))
+                [entry] = manifest['documents']
+                self.assertEqual(entry['row']['행정규칙종류'], '훈령')
+                self.assertEqual((self.raw / entry['path']).read_bytes(), A.encode(response))
+                A.build(self.raw, self.dest)
+                index = json.loads((self.dest / 'admrul/index.json').read_bytes())
+                self.assertEqual(list(index['documents']), ['조사사무처리규정 (국세청 훈령 101)'])
+                self.assertEqual(A.verify(self.dest)['documents'], 1)
+
+    def test_verify_rejects_prefixed_asset_kind_with_matching_index_and_hash(self):
+        self.collected(Fake([row()]))
+        A.build(self.raw, self.dest)
+        self.assertEqual(A.verify(self.dest)['documents'], 1)
+        index_path = self.dest / 'admrul/index.json'
+        index = json.loads(index_path.read_bytes())
+        [entry] = index['documents'].values()
+        doc_path = self.dest / f"admrul/docs/{entry['mst']}.json"
+        doc = json.loads(doc_path.read_bytes())
+        doc[0]['kc'] = '국세청훈령'
+        raw = A.encode(doc)
+        doc_path.write_bytes(raw)
+        entry.update(kc='국세청훈령', bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        index['documents'] = {f"{entry['t']} ({entry['org']} {entry['kc']} {entry['id']})": entry}
+        index_path.write_bytes(A.encode(index))
+        with self.assertRaisesRegex(ValueError, 'ADMRUL_ASSET_METADATA'):
+            A.verify(self.dest)
 
     def test_org_kind_keyword_and_customs_filters(self):
         rows=[row(),row(2,'기획재정부','법인 과세 기준','고시'),
@@ -662,6 +757,7 @@ class CatalogFailureDiagnostics(unittest.TestCase):
             'admrul_where': f'https://x.invalid/?OC={self.SECRET}'}))
         summary = work / 'summary.md'
         env = {k: v for k, v in os.environ.items() if k != 'GITHUB_STEP_SUMMARY'}
+        env['GITHUB_WORKSPACE'] = str(ROOT)
         env['GITHUB_STEP_SUMMARY'] = str(summary)
         out = subprocess.run([sys.executable, '-I', '-c', script], cwd=work, env=env,
                              capture_output=True, text=True, check=True).stdout
@@ -830,9 +926,11 @@ class NotYetEffective(unittest.TestCase):
         step = next(s for s in flow['jobs']['collect']['steps'] if s.get('name', '').startswith(step_prefix))
         return step['run'].split(marker, 1)[1].split('\nPY\n', 1)[0]
 
-    def run_script(self, script, cwd):
+    def run_script(self, script, cwd, **extra_env):
         env = {k: v for k, v in os.environ.items() if k != 'GITHUB_STEP_SUMMARY'}
+        env['GITHUB_WORKSPACE'] = str(ROOT)
         env['GITHUB_STEP_SUMMARY'] = str(cwd / 'summary.md')
+        env.update(extra_env)
         out = subprocess.run([sys.executable, '-I', '-c', script], cwd=cwd, env=env,
                              capture_output=True, text=True, check=True).stdout
         summary = cwd / 'summary.md'
@@ -963,6 +1061,8 @@ class PendingPair(unittest.TestCase):
                 self.assertEqual(self.kinds([dict(r) for r in rows])['duplicate_kind'], [kind])
         self.assertEqual(self.kinds([current, other(pend, 행정규칙종류='고시')])['duplicate_kind'],
                          ['pending_effective_mismatch'])
+        self.assertEqual(self.kinds([current, other(pend, 행정규칙종류='국세청공고')])['duplicate_kind'],
+                         ['pending_effective_mismatch'])
         # Priority when two kinds overlap.
         overlaps = {
             'more_than_two': [current, dict(current), other(current, 요청부처='재정경제부')],
@@ -988,6 +1088,25 @@ class PendingPair(unittest.TestCase):
         # An accepted pair next to a bad repeat does not hide the failure.
         self.assertEqual(self.kinds([current, pend, second, other(second)])['duplicate_kind'],
                          ['effective_effective'])
+
+    def test_ministry_prefixes_in_current_and_pending_pairs(self):
+        for kind, reason in (('계약예규', 'OUTSIDE_KINDS'), ('고시', A.NOT_YET_EFFECTIVE)):
+            with self.subTest(kind=kind):
+                current = row(1, '재정경제부', '소득세 납세절차', f'기획재정부{kind}')
+                pending = self.pending(current, 행정규칙종류=f'재정경제부{kind}')
+                client = Fake([current, pending, row(2)])
+                self.assertTrue(A.collect(client, self.root / kind, DATE))
+                manifest = json.loads((self.root / kind / 'manifest.json').read_bytes())
+                excluded = [e for e in manifest['excluded'] if e['id'] == '101']
+                self.assertNotIn(pending['행정규칙일련번호'], self.details_requested(client))
+                if kind == '계약예규':
+                    self.assertEqual([e['reason'] for e in excluded], [reason, reason])
+                    self.assertNotIn(current['행정규칙일련번호'], self.details_requested(client))
+                else:
+                    [entry] = excluded
+                    self.assertEqual(entry['reason'], reason)
+                    self.assertTrue(entry['current_edition_listed'])
+                    self.assertIn(current['행정규칙일련번호'], self.details_requested(client))
 
     def test_both_in_force_editions_still_fail_after_effective_date(self):
         # Fixed on purpose: no rule picks one of two in-force editions (needs a design decision).
@@ -1332,27 +1451,57 @@ class Scope(unittest.TestCase):
             for leaked in (self.SECRET, 'http', 'OC=', '홈택스'):
                 self.assertNotIn(leaked, blob)
 
-    def test_workflow_reports_kind_shapes_from_documents_and_exclusions(self):
+    def collect_with_step_outputs(self, client, expected_exit):
+        output = self.root / 'output'
         raw = self.root / 'auto/admrul'
-        long_kind = '가' * 11
+        env = {'LAW_OC': 'fixture-credential-only', 'GITHUB_OUTPUT': str(output),
+               'GITHUB_STEP_SUMMARY': str(self.root / 'collect-summary.md')}
+        with fake_remote_ledger('ADMRUL_DAILY_CALLS'), patch.dict(os.environ, env), \
+             patch.object(sys, 'argv', ['admrul', 'collect', '--out', str(raw), '--partial-ok']), \
+             patch.object(A, 'Client', return_value=client), patch.object(A, 'today', return_value=DATE):
+            self.assertEqual(A.main(), expected_exit)
+        self.assertNotIn('fixture-unsafe-kind', output.read_text(encoding='utf-8'))
+        return dict(line.split('=', 1) for line in output.read_text(encoding='utf-8').splitlines())
+
+    def test_workflow_reports_observed_normalized_and_mapped_kinds(self):
+        short_kind = '기획재정부국무총리훈령'
+        long_kind = '가' * 16
         spaced_kind = '훈 령'
-        unsafe_kind = 'OC=fixture-unsafe-kind'
-        kinds = ('훈령', '공고', '123', 'A2', spaced_kind, long_kind, unsafe_kind)
+        unsafe_kind = 'https://x.invalid/\nunsafe=fixture-unsafe-kind'
+        kinds = ('국세청훈령', '공고', '123', 'A2', spaced_kind, short_kind, long_kind, unsafe_kind)
         rows = [row(i, kind=kind) for i, kind in enumerate(kinds, 1)]
-        rows += [row(20, '재정경제부', '소득세 납세절차', '예규'),
+        rows += [row(20, '재정경제부', '소득세 납세절차', '기획재정부예규'),
                  row(21, '재정경제부', '소득세 납세절차', '123')]
-        self.assertTrue(A.collect(Fake(rows), raw, DATE))
+        outputs = self.collect_with_step_outputs(Fake(rows), 0)
         helper = NotYetEffective()
-        out, summary = helper.run_script(helper.workflow_script('Progress'), self.root)
-        expected = {'국세청': {'훈령': 1, '공고': 1, '숫자': 1, '영문숫자': 1, '빈칸 든 한글': 1,
-                            '한글 11자 이상': 1, '그 밖': 1, '지침': 3},
-                    '재정경제부': {'예규': 1, '숫자': 1, '훈령': 8}}
-        lines = [line.split('kinds_observed=', 1)[1] for line in out.splitlines() if 'kinds_observed=' in line]
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(json.loads(lines[0]), expected)
-        self.assertIn(f'`kinds_observed={lines[0]}`', summary)
-        for value in ('123', 'A2', spaced_kind, long_kind, unsafe_kind):
-            self.assertNotIn(value, lines[0])
+        out, summary = helper.run_script(helper.workflow_script('Progress'), self.root,
+                                         KINDS_OBSERVED=outputs['kinds_observed'],
+                                         KINDS_MAPPED=outputs['kinds_mapped'])
+        common = {'공고': 1, '숫자': 1, '영문숫자': 1, '빈칸 든 한글': 1,
+                  short_kind: 1, '한글 16자 이상': 1, '그 밖': 1, '지침': 2}
+        expected = {
+            'kinds_observed': {'국세청': {**common, '국세청훈령': 1},
+                               '재정경제부': {'기획재정부예규': 1, '숫자': 1, '훈령': 8}},
+            'kinds_normalized': {'국세청': {**common, '훈령': 1},
+                                 '재정경제부': {'예규': 1, '숫자': 1, '훈령': 8}},
+            'kinds_mapped': {'국세청훈령→훈령': 1, '기획재정부예규→예규': 1},
+        }
+        for name, counts in expected.items():
+            [value] = [line.split(f'{name}=', 1)[1] for line in out.splitlines() if f'{name}=' in line]
+            self.assertEqual(json.loads(value), counts)
+            self.assertIn(f'`{name}={value}`', summary)
+            for kind in ('123', 'A2', spaced_kind, long_kind, 'fixture-unsafe-kind', 'https://x.invalid'):
+                self.assertNotIn(kind, value)
+
+    def test_observed_kinds_survive_empty_scope_catalog_cleanup(self):
+        raw = self.root / 'auto/admrul'
+        rows = [row(kind='국세청지침'), row(2, '재정경제부', '인사관리규정', '재정경제부훈령')]
+        outputs = self.collect_with_step_outputs(Fake(rows), 1)
+        self.assertEqual(outputs['exit_reason'], 'RUN_FAILURE ADMRUL_SCOPE_EMPTY')
+        self.assertFalse((raw / 'catalog').exists())
+        self.assertEqual(json.loads(outputs['kinds_observed']),
+                         {'국세청': {'국세청지침': 1, '지침': 9}, '재정경제부': {'재정경제부훈령': 1, '훈령': 9}})
+        self.assertEqual(json.loads(outputs['kinds_mapped']), {'재정경제부훈령→훈령': 1})
 
 
 
