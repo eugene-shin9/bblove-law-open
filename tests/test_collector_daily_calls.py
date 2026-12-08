@@ -14,7 +14,7 @@ import urllib.error
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from test_admrul import A, Fake as AdminSource
+from test_admrul import A, Fake as AdminSource, row
 from test_collection_finish import response
 from test_precedent_d1 import DATE, FakeClient, encoded
 import bblove_law_all as law
@@ -107,6 +107,36 @@ class CollectorDailyCalls(unittest.TestCase):
         self.assertEqual(len(self.sent), 3)
         self.assertNotIn(first_detail, self.sent)
         self.assertEqual(self.manifest()['status'], 'COMPLETE')
+
+    def test_admin_empty_scope_refetches_six_pages_per_run_and_recovers_same_day(self):
+        self.now += timedelta(days=1)
+        rows = [row(i, org, '소득세 합성 규정', kind='123')
+                for org, ids in (('국세청', range(1, 252)), ('재정경제부', range(252, 505)))
+                for i in ids]
+        for run in range(1, 4):
+            with self.subTest(run=run), redirect_stdout(StringIO()) as stdout:
+                self.assertEqual(self.invoke(A, AdminSource(rows), 300), 1)
+            self.assertIn('ADMRUL_EXIT RUN_FAILURE ADMRUL_SCOPE_EMPTY', stdout.getvalue())
+            self.assertTrue(self.output.read_text().endswith(
+                'exit_reason=RUN_FAILURE ADMRUL_SCOPE_EMPTY\ncomplete=false\n'))
+            manifest = self.manifest()
+            self.assertEqual((manifest['status'], manifest['documents'], manifest['api_calls']),
+                             ('INCOMPLETE', [], 6))
+            self.assertEqual(len(manifest['excluded']), 504)
+            self.assertFalse((self.out / 'catalog.json').exists())
+            self.assertFalse((self.out / 'catalog').exists())
+            self.assertFalse((self.out / A.LAST_COMPLETE_COUNT).exists())
+            self.assertEqual(self.sent, [('lawSearch.do', None)] * (6 * run))
+            self.assertIn(f'오늘 {6 * run}/300', self.summary.read_text())
+
+        for index in (*range(200), *range(251, 282)):
+            rows[index]['행정규칙종류'] = '훈령'
+        self.assertEqual(self.invoke(A, AdminSource(rows), 300), 0)
+        self.assertEqual(self.sent[18:24], [('lawSearch.do', None)] * 6)
+        self.assertEqual(len(self.sent), 255)
+        self.assertIn('오늘 255/300', self.summary.read_text())
+        self.assertEqual(self.manifest()['status'], 'COMPLETE')
+        self.assertEqual(A.last_complete_count(self.out), 231)
 
     def test_committee_and_fulltext_stop_at_the_shared_cap(self):
         source = FakeClient(count=3, nts_rows=[])

@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from build_mcp_assets_official import encode, iso, META_LIMIT
 
 ADMRUL_DAILY_LIMIT = 300
+LAST_COMPLETE_COUNT = 'last-complete-count.json'
 ADMRUL_DOCUMENT_FAILURES = {
     'ADMRUL_ATTACHMENT_SHAPE', 'ADMRUL_BODY_MISSING', 'ADMRUL_BODY_SHAPE',
     'ADMRUL_DUPLICATE_ARTICLE', 'ADMRUL_ID_INVALID', 'ADMRUL_METADATA_MISSING',
@@ -537,6 +538,23 @@ def failure_site(exc):
             'admrul_where': _site(own[-1]) if own else None}
 
 
+def last_complete_count(out):
+    path = out / LAST_COMPLETE_COUNT
+    if path.exists():
+        count = strict_json(path.read_bytes())
+        if type(count) is int and count > 0:
+            return count
+    return None
+
+
+def scope_failure(count, previous_count):
+    if count == 0:
+        return 'ADMRUL_SCOPE_EMPTY'
+    if previous_count is not None and 2 * count < previous_count:
+        return 'ADMRUL_SCOPE_SHRANK'
+    return None
+
+
 def collect(client, out, date):
     out = Path(out)
     check_date(date, 'collection date')
@@ -607,9 +625,11 @@ def collect(client, out, date):
         current = entry['row'].get(CURRENT_EDITION)
         if entry['reason'] == NOT_YET_EFFECTIVE and (entry['id'], current) in listed:
             entry.update(current_edition_listed=True, current_edition_mst=current)
+    documents = manifest['documents']
+    scope_error = scope_failure(len(documents), last_complete_count(out))
     budget = False
-    for entry in manifest['documents']:
-        if budget:
+    for entry in documents:
+        if budget or scope_error:
             break
         target = out / entry['path']
         cached = old.get(entry['id'], {})
@@ -635,29 +655,38 @@ def collect(client, out, date):
             budget = reason in BUDGET_REASONS
         manifest['api_calls'] = client.calls
         save(path, manifest)
-    manifest['status'] = 'COMPLETE' if collection_complete(manifest['documents']) else 'INCOMPLETE'
+    complete = not scope_error and collection_complete(documents)
+    manifest['status'] = 'COMPLETE' if complete else 'INCOMPLETE'
     manifest['api_calls'] = client.calls
     manifest['finished_at'] = stamp()
     save(path, manifest)
+    if scope_error:
+        # Keep the failed list's diagnostics in the manifest, but refetch the list next run.
+        (out / 'catalog.json').unlink(missing_ok=True)
+        shutil.rmtree(out / 'catalog')
     save(out / 'collection-failures.json', [
         {k: e[k] for k in ('id', 'mst', 'title', 'status', 'reason') if k in e}
-        for e in manifest['documents'] if e['status'] != 'SUCCESS'])
-    return manifest['status'] == 'COMPLETE'
+        for e in documents if e['status'] != 'SUCCESS'])
+    if complete:
+        save(out / LAST_COMPLETE_COUNT, len(documents))
+    return complete
 
 
 def only_budget(out):
     manifest = strict_json((out / 'manifest.json').read_bytes())
-    budget_only, _, _ = collection_outcome(manifest)
+    budget_only, _, _ = collection_outcome(manifest, last_complete_count(out))
     return budget_only
 
 
-def collection_outcome(manifest):
+def collection_outcome(manifest, previous_count=None):
     if manifest.get('catalog_failure'):
         reason = manifest['catalog_failure']
         if reason in BUDGET_REASONS:
             return True, 'PARTIAL_BUDGET', None
         return False, f'CATALOG_FAILED {safe_reason(reason)}', None
     reason, counts = partial_collection_outcome(manifest['documents'], ADMRUL_DOCUMENT_FAILURES)
+    if scope_error := scope_failure(len(manifest['documents']), previous_count):
+        return False, f'RUN_FAILURE {scope_error}', counts
     return reason == 'PARTIAL_BUDGET', 'COMPLETE' if manifest.get('status') == 'COMPLETE' else reason, counts
 
 
@@ -805,7 +834,7 @@ def main():
             complete = collect(Client(credential, seconds=args.seconds, daily=daily), args.out, today())
             finish_daily_calls(daily)
             manifest = strict_json((args.out / 'manifest.json').read_bytes())
-            budget_only, reason, counts = collection_outcome(manifest)
+            budget_only, reason, counts = collection_outcome(manifest, last_complete_count(args.out))
             print('ADMRUL_COMPLETE' if complete else 'ADMRUL_INCOMPLETE')
             report_collection_exit('ADMRUL_EXIT', complete, reason, counts)
             return 0 if complete or (args.partial_ok and budget_only) else 1

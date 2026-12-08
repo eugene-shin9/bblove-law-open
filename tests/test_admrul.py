@@ -345,6 +345,44 @@ class AdminRules(unittest.TestCase):
         self.assertFalse(A.collect(c,self.raw,'20261017'))
         with self.assertRaisesRegex(ValueError,'INCOMPLETE'):A.build(self.raw,self.dest)
 
+    def test_scope_shrink_preserves_baseline_and_raw_then_accepts_exact_half(self):
+        rows = [row(i) for i in range(1, 7)]
+        _, first = self.collected(Fake(rows))
+        originals = {e['path']: (self.raw / e['path']).read_bytes() for e in first['documents']}
+        baseline = self.raw / A.LAST_COMPLETE_COUNT
+        self.assertEqual(json.loads(baseline.read_bytes()), 6)
+        next_day = '20261017'
+        client = Fake(rows[:2])
+        self.assertFalse(A.collect(client, self.raw, next_day))
+        shrunk = json.loads((self.raw / 'manifest.json').read_bytes())
+        self.assertEqual(shrunk['status'], 'INCOMPLETE')
+        self.assertEqual(A.collection_outcome(shrunk, A.last_complete_count(self.raw)),
+                         (False, 'RUN_FAILURE ADMRUL_SCOPE_SHRANK',
+                          {'document_failures': 0, 'limit': 5, 'pending': 2}))
+        self.assertFalse(A.only_budget(self.raw))
+        self.assertEqual(json.loads(baseline.read_bytes()), 6)
+        self.assertEqual([ep for ep, _, _ in client.requests], ['lawSearch.do'] * 2)
+        self.assertFalse((self.raw / 'catalog.json').exists())
+        self.assertFalse((self.raw / 'catalog').exists())
+        self.assertEqual({p: (self.raw / p).read_bytes() for p in originals}, originals)
+        with self.assertRaisesRegex(ValueError, '^ADMRUL_INCOMPLETE_COLLECTION$'):
+            A.build(self.raw, self.dest)
+
+        client = Fake(rows[:3])
+        self.assertTrue(A.collect(client, self.raw, next_day))
+        self.assertEqual([ep for ep, _, _ in client.requests], ['lawSearch.do'] * 2 + ['lawService.do'])
+        self.assertEqual(json.loads(baseline.read_bytes()), 3)
+
+        self.assertFalse(A.collect(Fake([row(kind='공고')]), self.raw, '20261018'))
+        self.assertEqual(json.loads(baseline.read_bytes()), 3)
+        self.assertEqual({p: (self.raw / p).read_bytes() for p in originals}, originals)
+
+    def test_legacy_complete_checkpoint_does_not_seed_baseline(self):
+        self.collected(Fake([row(i) for i in range(1, 7)]))
+        (self.raw / A.LAST_COMPLETE_COUNT).unlink()
+        self.assertTrue(A.collect(Fake([row()]), self.raw, '20261017'))
+        self.assertEqual(A.last_complete_count(self.raw), 1)
+
     def test_partial_budget_with_detail_failures(self):
         rows = [row(i, title=f'세무조사 규정 {i}') for i in range(1, 232)]
         stop_mst = rows[6]['행정규칙일련번호']
@@ -1293,6 +1331,28 @@ class Scope(unittest.TestCase):
         for blob in (out, summary):
             for leaked in (self.SECRET, 'http', 'OC=', '홈택스'):
                 self.assertNotIn(leaked, blob)
+
+    def test_workflow_reports_kind_shapes_from_documents_and_exclusions(self):
+        raw = self.root / 'auto/admrul'
+        long_kind = '가' * 11
+        spaced_kind = '훈 령'
+        unsafe_kind = 'OC=fixture-unsafe-kind'
+        kinds = ('훈령', '공고', '123', 'A2', spaced_kind, long_kind, unsafe_kind)
+        rows = [row(i, kind=kind) for i, kind in enumerate(kinds, 1)]
+        rows += [row(20, '재정경제부', '소득세 납세절차', '예규'),
+                 row(21, '재정경제부', '소득세 납세절차', '123')]
+        self.assertTrue(A.collect(Fake(rows), raw, DATE))
+        helper = NotYetEffective()
+        out, summary = helper.run_script(helper.workflow_script('Progress'), self.root)
+        expected = {'국세청': {'훈령': 1, '공고': 1, '숫자': 1, '영문숫자': 1, '빈칸 든 한글': 1,
+                            '한글 11자 이상': 1, '그 밖': 1, '지침': 3},
+                    '재정경제부': {'예규': 1, '숫자': 1, '훈령': 8}}
+        lines = [line.split('kinds_observed=', 1)[1] for line in out.splitlines() if 'kinds_observed=' in line]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), expected)
+        self.assertIn(f'`kinds_observed={lines[0]}`', summary)
+        for value in ('123', 'A2', spaced_kind, long_kind, unsafe_kind):
+            self.assertNotIn(value, lines[0])
 
 
 
