@@ -35,7 +35,7 @@ LAST_COMPLETE_COUNT = 'last-complete-count.json'
 ADMRUL_DOCUMENT_FAILURES = {
     'ADMRUL_ATTACHMENT_SHAPE', 'ADMRUL_BODY_MISSING', 'ADMRUL_BODY_SHAPE',
     'ADMRUL_DUPLICATE_ARTICLE', 'ADMRUL_ID_INVALID', 'ADMRUL_METADATA_MISSING',
-    'ADMRUL_NOT_CURRENT', 'ADMRUL_ORG_CODE_MISMATCH',
+    'ADMRUL_NOT_CURRENT', 'ADMRUL_ORG_CODE_MISMATCH', 'ADMRUL_EXTRA_ORG_CODE_INVALID',
 }
 
 
@@ -325,7 +325,7 @@ def parse_extra_page(doc, title, date, kinds=None):
     rows = [value] if isinstance(value, dict) else value
     if not isinstance(rows, list) or len(rows) > 100:
         raise ValueError(EXTRA_ROW_INVALID)
-    selected, codes = [], {}
+    selected = []
     for row in rows:
         if not isinstance(row, dict) or row.get('행정규칙명') != title:
             continue
@@ -333,10 +333,8 @@ def parse_extra_page(doc, title, date, kinds=None):
         if kinds is not None:
             kind_name = kind if re.fullmatch(r'[가-힣 ,·]{1,80}', kind) else kind_label(kind)
             kinds[org_label(org)][kind_name] += 1
-        item = selected_row(row, org, date, (title,))
-        selected.append(item)
-        codes[item['행정규칙일련번호']] = text(row, '소관부처코드')
-    return selected, codes
+        selected.append(selected_row(row, org, date, (title,)))
+    return selected
 
 
 def read_catalog_page(out, path, receipt):
@@ -345,7 +343,7 @@ def read_catalog_page(out, path, receipt):
     return raw if receipt.get('sha256') == hashlib.sha256(raw).hexdigest() else None
 
 
-def collect_extra_catalog(client, out, date, cached, persist, rows, titles, progress, org_codes):
+def collect_extra_catalog(client, out, date, cached, persist, rows, titles, progress, extra_editions):
     org_ids = {row['행정규칙ID'] for row in rows}
     accepted_ids = set(org_ids)
     failures = Counter()
@@ -365,8 +363,8 @@ def collect_extra_catalog(client, out, date, cached, persist, rows, titles, prog
                     raise
                 clean, _ = sanitized(doc, getattr(client, 'credential', ''))
                 raw = encode(clean)
-            batch, codes = parse_extra_page(safe_raw(raw, getattr(client, 'credential', '')),
-                                            title, date, progress['extra_kinds'])
+            batch = parse_extra_page(safe_raw(raw, getattr(client, 'credential', '')),
+                                     title, date, progress['extra_kinds'])
             ids = {row['행정규칙ID'] for row in batch}
             if not ids:
                 raise ValueError(EXTRA_NOT_FOUND)
@@ -379,11 +377,9 @@ def collect_extra_catalog(client, out, date, cached, persist, rows, titles, prog
             else:
                 if rid in accepted_ids:
                     raise ValueError(EXTRA_AMBIGUOUS)
-                if any(not re.fullmatch(r'[0-9]{7}', code) for code in codes.values()):
-                    raise ValueError(EXTRA_ROW_INVALID)
                 rows.extend(batch)
                 accepted_ids.add(rid)
-                org_codes.update({edition_key(row): codes[row['행정규칙일련번호']] for row in batch})
+                extra_editions.update(edition_key(row) for row in batch)
                 selected = True
             progress['extra_found'] += 1
         except PilotBlocked:
@@ -407,13 +403,17 @@ def edition_key(row):
     return row['행정규칙ID'], row['행정규칙일련번호']
 
 
-def extra_org_codes(source, date, titles):
-    """Recheck the same hashed title evidence during offline asset build."""
+def title_search_editions(source, date, titles):
+    """Recover title-only provenance from the same hashed selection evidence.
+
+    A title search can also return a ministry that has an organization catalog.
+    The ministry name alone cannot distinguish the two selection routes.
+    """
     catalog_path = source / 'catalog.json'
     if not catalog_path.exists():
-        return {}
+        return set()
     checkpoint = strict_json(catalog_path.read_bytes())
-    result = {}
+    result = set()
     if checkpoint.get('date') != date or checkpoint.get('policy') != POLICY:
         return result
     for receipt in checkpoint['pages']:
@@ -424,12 +424,11 @@ def extra_org_codes(source, date, titles):
         raw = read_catalog_page(source, path, receipt) if receipt.get('path') == path else None
         if raw is None:
             raise ValueError(EXTRA_ROW_INVALID)
-        rows, codes = parse_extra_page(safe_raw(raw), title, date)
-        result.update({edition_key(row): codes[row['행정규칙일련번호']] for row in rows})
+        result.update(edition_key(row) for row in parse_extra_page(safe_raw(raw), title, date))
     return result
 
 
-def catalog(client, out, date, kind_counts=None, *, extra_titles=None, progress=None, org_codes=None):
+def catalog(client, out, date, kind_counts=None, *, extra_titles=None, progress=None, extra_editions=None):
     """Replay sanitized selection pages; only detail bytes are law originals."""
     checkpoint = out / 'catalog.json'
     cached = strict_json(checkpoint.read_bytes()) if checkpoint.exists() else {}
@@ -441,8 +440,8 @@ def catalog(client, out, date, kind_counts=None, *, extra_titles=None, progress=
         progress = {}
     progress.update(extra_titles=len(extra_titles), extra_found=0, extra_already_in_scope=0, extra_not_found=[],
                     extra_ambiguous=[], extra_row_invalid=[], extra_kinds=defaultdict(Counter), extra_failures={})
-    if org_codes is None:
-        org_codes = {}
+    if extra_editions is None:
+        extra_editions = set()
 
     def persist(path, raw, **selection):
         target = out / path
@@ -484,7 +483,7 @@ def catalog(client, out, date, kind_counts=None, *, extra_titles=None, progress=
     # Duplicates are judged once both ministries are fully read, so an accepted
     # pair may sit on different pages; every other repeat still fails the list.
     check_duplicates(rows, extra_titles)
-    collect_extra_catalog(client, out, date, cached, persist, rows, extra_titles, progress, org_codes)
+    collect_extra_catalog(client, out, date, cached, persist, rows, extra_titles, progress, extra_editions)
     return rows
 
 
@@ -690,7 +689,8 @@ def attachment_row(value):
     return ['안내', '', '\n'.join([ATTACHMENT_ONLY_NOTICE, *lines])]
 
 
-def validate_raw(raw, row, date, credential='', removals=None, *, extra_titles=(), org_code=None):
+def validate_raw(raw, row, date, credential='', removals=None, *, extra_titles=(),
+                 title_search=False, observed_codes=None):
     doc = safe_raw(raw, credential)
     service = doc.get('AdmRulService') if isinstance(doc, dict) else None
     if not isinstance(service, dict):
@@ -701,10 +701,16 @@ def validate_raw(raw, row, date, credential='', removals=None, *, extra_titles=(
         raise ValueError('ADMRUL_METADATA_MISMATCH')
     if text(basic, '현행여부') != 'Y':
         raise ValueError('ADMRUL_NOT_CURRENT')
-    requested = row.get('요청부처') or current_org(actual['소관부처명'])
-    expected_code = ORG.get(requested) if org_code is None else org_code
-    if not expected_code or text(basic, '소관부처코드') != expected_code:
-        raise ValueError('ADMRUL_ORG_CODE_MISMATCH')
+    org_code = text(basic, '소관부처코드')
+    if title_search:
+        if not re.fullmatch(r'[0-9]+', org_code):
+            raise ValueError('ADMRUL_EXTRA_ORG_CODE_INVALID')
+        if observed_codes is not None:
+            observed_codes.setdefault(org_label(actual['소관부처명']), org_code)
+    else:
+        requested = row.get('요청부처') or current_org(actual['소관부처명'])
+        if org_code != ORG.get(requested):
+            raise ValueError('ADMRUL_ORG_CODE_MISMATCH')
     # Guide declares 조문내용, not the normal law's 조문/조문단위 envelope.
     # No guessed dictionary flattening: a different JSON nesting must be reviewed.
     attachment_only = False
@@ -786,11 +792,11 @@ def collect(client, out, date, kind_counts=None):
                    if e.get('reason') == NOT_YET_EFFECTIVE and e.get('previous_edition_dropped')}
     manifest = {'schema': 2, 'policy': POLICY, 'scope': SCOPE, 'date': date, 'status': 'INCOMPLETE',
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
-    progress, org_codes = {}, {}
+    progress, extra_editions, observed_codes = {}, set(), {}
     try:
         extra_titles = load_extra_titles(required=True)
         rows = catalog(client, out, date, kind_counts, extra_titles=extra_titles,
-                       progress=progress, org_codes=org_codes)
+                       progress=progress, extra_editions=extra_editions)
     except DailyLedgerError:
         raise
     except Exception as exc:
@@ -871,7 +877,8 @@ def collect(client, out, date, kind_counts=None):
             entry.update(sha256=hashlib.sha256(raw).hexdigest(), reused=reuse,
                          collected_at=cached.get('collected_at', stamp()) if reuse else stamp())
             _, arts = validate_raw(raw, entry['row'], date, getattr(client, 'credential', ''), entry,
-                                   extra_titles=extra_titles, org_code=org_codes.get(edition_key(entry['row'])))
+                                   extra_titles=extra_titles, title_search=edition_key(entry['row']) in extra_editions,
+                                   observed_codes=observed_codes)
             entry.update(status='SUCCESS', articles=len(arts))
         except DailyLedgerError:
             raise
@@ -883,6 +890,9 @@ def collect(client, out, date, kind_counts=None):
             budget = reason in BUDGET_REASONS
         manifest['api_calls'] = client.calls
         save(path, manifest)
+    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(summary, 'a', encoding='utf-8') as stream:
+            stream.write('\n`extra_org_codes=' + json.dumps(observed_codes, ensure_ascii=False, sort_keys=True) + '`\n')
     complete = not scope_error and collection_complete(documents)
     manifest['status'] = 'COMPLETE' if complete else 'INCOMPLETE'
     manifest['api_calls'] = client.calls
@@ -925,7 +935,7 @@ def build(source, dest):
         raise ValueError('ADMRUL_INCOMPLETE_COLLECTION')
     check_date(manifest['date'], 'admrul collection date')
     extra_titles = load_extra_titles()
-    org_codes = extra_org_codes(source, manifest['date'], extra_titles)
+    extra_editions = title_search_editions(source, manifest['date'], extra_titles)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp)
@@ -945,7 +955,7 @@ def build(source, dest):
                 raise ValueError('ADMRUL_RAW_HASH_MISMATCH')
             marks = {}
             _, arts = validate_raw(raw, e['row'], manifest['date'], removals=marks,
-                                   extra_titles=extra_titles, org_code=org_codes.get(edition_key(row)))
+                                   extra_titles=extra_titles, title_search=edition_key(row) in extra_editions)
             if len(arts) != e['articles']:
                 raise ValueError('ADMRUL_ARTICLE_COUNT_MISMATCH')
             # Recalculated from the exact original; a manifest without these keys predates them.
