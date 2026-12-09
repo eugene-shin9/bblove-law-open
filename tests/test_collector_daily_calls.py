@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 from test_admrul import A, Fake as AdminSource, row
+from test_admrul_extra import CODE, TITLE, ExtraFake, extra_detail, extra_row
 from test_collection_finish import response
 from test_precedent_d1 import DATE, FakeClient, encoded
 import bblove_law_all as law
@@ -63,6 +64,7 @@ class CollectorDailyCalls(unittest.TestCase):
         argv = ['collector', 'collect', '--partial-ok'] if admin else ['collector']
         with (patch.dict(os.environ, {'LAW_OC': 'synthetic-credential', f'{name}_DAILY_CALLS': str(cap),
                                      'GITHUB_STEP_SUMMARY': str(self.summary), 'GITHUB_OUTPUT': str(self.output)}, clear=True),
+              patch.object(A, 'load_extra_titles', return_value=getattr(source, 'titles', ())),
               patch.object(module, 'today', side_effect=lambda: self.now.strftime('%Y%m%d')),
               patch.object(sys, 'argv', [*argv, '--out', str(self.out)]),
               patch.object(module, 'Client', side_effect=lambda _, **kw: self.client(source, **kw))):
@@ -107,6 +109,26 @@ class CollectorDailyCalls(unittest.TestCase):
         self.assertEqual(len(self.sent), 3)
         self.assertNotIn(first_detail, self.sent)
         self.assertEqual(self.manifest()['status'], 'COMPLETE')
+
+    def test_admin_cap_during_title_catalog_resumes_with_partial_ok(self):
+        item = extra_row()
+        sid = item['행정규칙일련번호']
+        source = ExtraFake({TITLE: [item], '다른 가상 행정규칙': []}, details={sid: extra_detail(item, CODE)})
+        self.assertEqual(self.invoke(A, source, 3), 0)
+        self.assertEqual(self.manifest()['catalog_failure'], 'DAILY_CALL_CAP')
+        self.assertIn('exit_reason=PARTIAL_BUDGET', self.output.read_text())
+        receipts = json.loads((self.out / 'catalog.json').read_bytes())['pages']
+        self.assertEqual([p['title'] for p in receipts if 'title' in p], [TITLE])
+        self.assertEqual(self.invoke(A, source, 3), 0)
+        self.assertEqual(len(source.requests), 3)
+        # A new KST date refreshes current selection pages as for the ministry catalog.
+        self.now += timedelta(days=1)
+        self.assertEqual(self.invoke(A, source, 300), 0)
+        self.assertEqual(self.manifest()['status'], 'COMPLETE')
+        self.assertEqual(self.manifest()['documents'][-1]['status'], 'SUCCESS')
+        self.assertEqual([p['query'] for _, p, _ in source.requests if 'query' in p],
+                         [TITLE, TITLE, '다른 가상 행정규칙'])
+        self.assertIn('extra_titles=2 extra_found=1', self.summary.read_text())
 
     def test_admin_empty_scope_refetches_six_pages_per_run_and_recovers_same_day(self):
         self.now += timedelta(days=1)
