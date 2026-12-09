@@ -109,6 +109,34 @@ class FullLawTests(unittest.TestCase):
         self.assertFalse(supported({'법령구분명': '훈령'}))
         self.assertFalse(supported({'법령구분명': '규칙'}))
 
+    def test_additional_law_kinds_preserve_legacy_paths_and_report_catalog_rejections(self):
+        kinds = ('헌법', '감사원규칙', '헌법재판소규칙')
+        titles = ('대한민국헌법', '감사원 심사규칙', '헌법재판소 심판 규칙')
+        extra = [dict(ROW, 법령ID=f'{n:06}', 법령구분명=kind, 법령명한글=title)
+                 for n, (kind, title) in enumerate(zip(kinds, titles), 1)]
+        legacy = [dict(ROW, 법령ID='000100', 법령명한글=titles[0]),
+                  dict(ROW, 법령ID='000101', 법령구분명='대법원규칙', 법령명한글=titles[1])]
+        rejected = [dict(extra[0], 법령ID='000011', 시행일자='20260231'),
+                    dict(extra[1], 법령ID='000012', 현행연혁코드='연혁'),
+                    dict(extra[2], 법령ID='000013', 법령명한글='')]
+        other = [dict(ROW, 법령ID=f'{n:06}', 법령구분명=k)
+                 for n, k in enumerate(('국회규칙', '중앙선거관리위원회규칙', '헌법 '), 20)]
+        progress = {}
+        rows, count = catalog(FakeClient(extra + legacy + rejected + other), DATE, progress)
+        self.assertEqual((rows, count), (extra + legacy, 11))
+        self.assertEqual(progress['law_kinds_added'], dict.fromkeys(kinds, 1))
+        self.assertEqual(progress['law_kinds_rejected'],
+                         {'CATALOG_DATE_INVALID': 1, 'CATALOG_NOT_CURRENT': 1, 'CATALOG_TITLE_MISSING': 1})
+        self.assertEqual(progress['law_kinds_observed']['국회규칙'], 1)
+        self.assertEqual(progress['law_kinds_observed']['중앙선거관리위원회규칙'], 1)
+        without_collision = grouping(extra)
+        self.assertEqual([without_collision[r['법령ID']][1] for r in extra], ['법률', '시행규칙', '시행규칙'])
+        self.assertEqual([without_collision[r['법령ID']][0] for r in extra], list(titles))
+        mixed = grouping(rows)
+        self.assertEqual({lid: mixed[lid] for lid in ('000100', '000101')}, grouping(legacy))
+        with self.assertRaisesRegex(ValueError, 'CATALOG_NOT_CURRENT'):
+            catalog(FakeClient(extra + [dict(legacy[0], 현행연혁코드='연혁')]), DATE)
+
     def test_article_markdown_and_heading_exclusion(self):
         result = articles(DOC)
         self.assertEqual(result, [['제1조의2', '목적',

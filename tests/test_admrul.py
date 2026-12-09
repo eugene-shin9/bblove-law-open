@@ -23,6 +23,13 @@ import bblove_admrul as A
 DATE = '20261016'
 
 
+def setUpModule():
+    # These fixtures exercise the ministry catalogs with no title searches.
+    config = patch.object(A, 'load_extra_titles', return_value=())
+    config.start()
+    unittest.addModuleCleanup(config.stop)
+
+
 def row(i=1, org='국세청', title='조사사무처리규정', kind='훈령'):
     return {'행정규칙ID':str(100+i),'행정규칙일련번호':str(2100000000000+i),
         '행정규칙명':title,'행정규칙종류':kind,'소관부처명':org,
@@ -1252,7 +1259,7 @@ class PendingPair(unittest.TestCase):
 
 
 
-def old_exclusion(row):
+def old_exclusion(row, extra_titles=()):
     """Scope before 국세청 took every title (current Release assets were built with it)."""
     org = A.current_org(row['소관부처명'])
     if org not in A.ORG:
@@ -1392,7 +1399,7 @@ class Scope(unittest.TestCase):
         raw, dest = self.root / 'raw', self.root / 'assets'
         self.assertTrue(A.collect(Fake(self.rows()), raw, DATE))
         m = json.loads((raw / 'manifest.json').read_text(encoding='utf-8'))
-        self.assertEqual((m['policy'], m['scope']), ('tax-admrul-v1-no-customs', 'nts-all+mofe-keywords-3'))
+        self.assertEqual((m['policy'], m['scope']), ('tax-admrul-v1-no-customs', 'nts-all+mofe-keywords-3+extra-list-1'))
         A.build(raw, dest)
         path = dest / 'admrul/index.json'
         index = json.loads(path.read_text(encoding='utf-8'))
@@ -1431,7 +1438,7 @@ class Scope(unittest.TestCase):
         self.assertTrue(A.collect(client, raw, DATE))
         helper = NotYetEffective()
         out, summary = helper.run_script(helper.workflow_script('Progress'), work)
-        expected = ('scope=nts-all+mofe-keywords-3 docs_by_org={"국세청": 5, "기획재정부": 1, "재정경제부": 5} '
+        expected = ('scope=nts-all+mofe-keywords-3+extra-list-1 docs_by_org={"국세청": 5, "기획재정부": 1, "재정경제부": 5} '
                     'excluded_by_reason={"CUSTOMS_EXCLUDED": 1, "NO_TAX_KEYWORD": 3, "OUTSIDE_KINDS": 5}')
         self.assertIn(f'::notice title=admrul 범위::{expected}', out)
         self.assertIn(f'`{expected}`', summary)
@@ -1561,7 +1568,7 @@ class MofeNarrow(unittest.TestCase):
             client = Fake(rows)
             self.assertTrue(A.collect(client, raw, DATE))
             m = json.loads((raw / 'manifest.json').read_text(encoding='utf-8'))
-            self.assertEqual(m['scope'], 'nts-all+mofe-keywords-3')
+            self.assertEqual(m['scope'], 'nts-all+mofe-keywords-3+extra-list-1')
             reasons = {e['title']: e['reason'] for e in m['excluded']}
             self.assertTrue(all(reasons.get(t) == 'NO_TAX_KEYWORD' for t in self.DROPPED))
             self.assertEqual({e['title'] for e in m['documents']}, set(self.KEPT[:4]) | {'국세청 세무조사 시행세칙'})

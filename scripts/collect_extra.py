@@ -224,6 +224,7 @@ def report(out):
                 continue
             for query in row['search_totals']:
                 stream.write(f"  - 제목 검색 {query} · totalCnt {row['search_totals'][query]}\n")
+            stream.write("  - treaty_query_filtered=" + dumps(row['treaty_query_filtered'], ensure_ascii=False) + "\n")
             for query, entry in row['search_progress'].items():
                 stream.write(f"  - 진행 중인 제목 검색 {query} · 목록 {entry['listed']}/{entry['total']}\n")
             stream.write(f"  - 일련번호 합집합 {row['listed']} · 영문 없음 {row['english_missing']} · "
