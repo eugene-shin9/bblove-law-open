@@ -16,8 +16,11 @@ ALREADY = ('기술혁신형 중소기업 인증에 관한 고시', '신용회복
            '부동산가격안정심의위원회 운영규정', '외국환거래규정')
 
 
-def extra_row(i=71, title=TITLE, org='통계청', kind='통계청고시', code=CODE):
-    return {**row(i, org, title, kind), '소관부처코드': code}
+def extra_row(i=71, title=TITLE, org='통계청', kind='통계청고시'):
+    # Same keys as the published agency catalog response, including no ministry code.
+    return {**row(i, org, title, kind), 'id': str(i), '발령번호': '1', '생성일자': '20250101',
+            '제개정구분명': '제정', '제개정구분코드': '1',
+            '행정규칙상세링크': '/fixture'}
 
 
 def extra_detail(item, code):
@@ -63,13 +66,12 @@ class ExtraRules(unittest.TestCase):
             '다른 제목': [{'행정규칙명': '다른 제목 일부'}],
             '같은 이름': [extra_row(72, '같은 이름'), extra_row(73, '같은 이름')],
             '날짜 오류': [{**extra_row(74, '날짜 오류'), '시행일자': '20250231'}],
-            '코드 없음': [extra_row(75, '코드 없음', code='')],
             '검색 한도 초과': {'AdmRulSearch': {'totalCnt': '101'}},
             **{r['행정규칙명']: [r] for r in old},
         }
         client = ExtraFake(pages, old)
-        progress, codes = {}, {}
-        rows = A.catalog(client, self.out, DATE, extra_titles=client.titles, progress=progress, org_codes=codes)
+        progress, editions = {}, set()
+        rows = A.catalog(client, self.out, DATE, extra_titles=client.titles, progress=progress, extra_editions=editions)
         searched = [params for _, params, _ in client.requests if 'query' in params]
         self.assertEqual(searched, [
             {'target': 'admrul', 'nw': '1', 'search': 1, 'query': title, 'display': 100, 'page': 1}
@@ -77,17 +79,17 @@ class ExtraRules(unittest.TestCase):
         self.assertEqual(progress['extra_found'], 6)
         self.assertEqual(progress['extra_already_in_scope'], 5)
         self.assertEqual(progress['extra_failures'],
-                         {A.EXTRA_NOT_FOUND: 1, A.EXTRA_AMBIGUOUS: 1, A.EXTRA_ROW_INVALID: 3})
+                         {A.EXTRA_NOT_FOUND: 1, A.EXTRA_AMBIGUOUS: 1, A.EXTRA_ROW_INVALID: 2})
         self.assertEqual(progress['extra_not_found'], ['다른 제목'])
         self.assertEqual(progress['extra_ambiguous'], ['같은 이름'])
-        self.assertEqual(progress['extra_row_invalid'], ['날짜 오류', '코드 없음', '검색 한도 초과'])
-        self.assertEqual(progress['extra_kinds']['통계청']['통계청고시'], 6)
+        self.assertEqual(progress['extra_row_invalid'], ['날짜 오류', '검색 한도 초과'])
+        self.assertEqual(progress['extra_kinds']['통계청']['통계청고시'], 5)
         self.assertEqual([r['요청부처'] for r in rows if r['행정규칙명'] in ALREADY], ['재정경제부'] * 5)
         current, pending = (r for r in rows if r['행정규칙명'] == TITLE)
         self.assertEqual(current['요청부처'], '통계청')
         self.assertEqual(pending[A.CURRENT_EDITION], current['행정규칙일련번호'])
         self.assertTrue(pending[A.NOT_YET_EFFECTIVE])
-        self.assertEqual(codes, {A.edition_key(r): CODE for r in (current, pending)})
+        self.assertEqual(editions, {A.edition_key(r) for r in (current, pending)})
 
     def test_extra_kind_mapping_is_exact(self):
         for org, kind, expected in (
@@ -104,24 +106,18 @@ class ExtraRules(unittest.TestCase):
                 self.assertEqual(parsed['행정규칙종류'], expected)
                 self.assertEqual(A.exclusion(parsed, (TITLE,)), None if expected in A.KINDS else 'OUTSIDE_KINDS')
 
-    def test_collect_build_verify_bind_extra_edition_to_hashed_selection_evidence(self):
+    def test_collect_build_verify_title_search_without_catalog_ministry_code(self):
         item = extra_row()
         sid = item['행정규칙일련번호']
-        with patch.object(A, 'load_extra_titles', return_value=(TITLE,)):
-            bad = ExtraFake({TITLE: [item]}, details={sid: extra_detail(item, '1230000')})
-            self.assertTrue(A.collect(bad, self.out, DATE))
-            entry = json.loads((self.out / 'manifest.json').read_bytes())['documents'][-1]
-            self.assertEqual((entry['status'], entry['reason']), ('FAILED', 'ADMRUL_ORG_CODE_MISMATCH'))
-            good = ExtraFake({TITLE: [item]}, details={sid: extra_detail(item, CODE)})
-            changed = {**item, '행정규칙일련번호': str(int(sid) + 1)}
-            sid = changed['행정규칙일련번호']
-            good.pages[TITLE] = [changed]
-            good.extra_details[sid] = extra_detail(changed, CODE)
-            # Next date refreshes selection. The previous failure does not represent the new edition.
-            self.assertTrue(A.collect(good, self.out, '20261017'))
+        summary = self.root / 'summary.md'
+        with patch.object(A, 'load_extra_titles', return_value=(TITLE,)), \
+             patch.dict(A.os.environ, {'GITHUB_STEP_SUMMARY': str(summary)}):
+            client = ExtraFake({TITLE: [item]}, details={sid: extra_detail(item, CODE)})
+            self.assertTrue(A.collect(client, self.out, DATE))
             entry = json.loads((self.out / 'manifest.json').read_bytes())['documents'][-1]
             self.assertEqual((entry['title'], entry['status']), (TITLE, 'SUCCESS'))
             self.assertNotIn('소관부처코드', entry['row'])
+            self.assertIn('extra_org_codes={"통계청": "1240000"}', summary.read_text())
             A.build(self.out, self.dest)
             meta(self.dest)
             self.assertEqual(A.verify(self.dest, merge_meta=True)['documents'], 3)
@@ -141,6 +137,34 @@ class ExtraRules(unittest.TestCase):
                 self.assertTrue(A.collect(Fake(), regular, DATE))
             A.build(regular, self.dest)
             self.assertEqual(A.verify(self.dest)['documents'], 2)
+
+    def test_title_search_rejects_wrong_ministry_and_invalid_detail_code(self):
+        item = extra_row()
+        sid = item['행정규칙일련번호']
+        for i, (detail, reason) in enumerate((
+            (extra_detail({**item, '소관부처명': '관세청', '행정규칙종류': '고시'}, CODE),
+             'ADMRUL_METADATA_MISMATCH'),
+            (extra_detail(item, ''), 'ADMRUL_EXTRA_ORG_CODE_INVALID'),
+            (extra_detail(item, '코드'), 'ADMRUL_EXTRA_ORG_CODE_INVALID'),
+        )):
+            with self.subTest(reason=reason, case=i), patch.object(A, 'load_extra_titles', return_value=(TITLE,)):
+                out = self.root / str(i)
+                client = ExtraFake({TITLE: [item]}, details={sid: detail})
+                self.assertTrue(A.collect(client, out, DATE))
+                entry = json.loads((out / 'manifest.json').read_bytes())['documents'][-1]
+                self.assertEqual((entry['status'], entry['reason']), ('FAILED', reason))
+
+    def test_organization_catalog_selection_takes_precedence_for_allowlisted_ministry(self):
+        agency = row(1, '재정경제부', ALREADY[0], '고시')
+        title_only = extra_row(72, ALREADY[1], '재정경제부', '고시')
+        details = {r['행정규칙일련번호']: extra_detail(r, '1234') for r in (agency, title_only)}
+        client = ExtraFake({ALREADY[0]: [agency], ALREADY[1]: [title_only]}, rows=[agency], details=details)
+        with patch.object(A, 'load_extra_titles', return_value=client.titles):
+            self.assertTrue(A.collect(client, self.out, DATE))
+            entries = {e['title']: e for e in json.loads((self.out / 'manifest.json').read_bytes())['documents']}
+            self.assertEqual(entries[ALREADY[0]]['reason'], 'ADMRUL_ORG_CODE_MISMATCH')
+            self.assertEqual(entries[ALREADY[1]]['status'], 'SUCCESS')
+            self.assertEqual(A.build(self.out, self.dest)['documents'], 1)
 
     def test_title_named_checkpoint_survives_reordering_and_addition(self):
         first = ExtraFake({TITLE: []})
