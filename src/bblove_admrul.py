@@ -35,7 +35,7 @@ LAST_COMPLETE_COUNT = 'last-complete-count.json'
 ADMRUL_DOCUMENT_FAILURES = {
     'ADMRUL_ATTACHMENT_SHAPE', 'ADMRUL_BODY_MISSING', 'ADMRUL_BODY_SHAPE',
     'ADMRUL_DUPLICATE_ARTICLE', 'ADMRUL_ID_INVALID', 'ADMRUL_METADATA_MISSING',
-    'ADMRUL_NOT_CURRENT', 'ADMRUL_ORG_CODE_MISMATCH',
+    'ADMRUL_NOT_CURRENT', 'ADMRUL_ORG_CODE_MISMATCH', 'ADMRUL_EXTRA_ORG_CODE_INVALID',
 }
 
 
@@ -45,7 +45,7 @@ def admrul_daily_ceiling(day):
 
 ORG = {'국세청': '1210000', '재정경제부': '1053000'}
 # 기획재정부 was renamed 재정경제부 (정부조직법 제29조·제30조, 개정 2025.10.1). Rules issued
-# before the rename may still carry the former name; any other ministry still fails closed.
+# before the rename may still carry the former name.
 FORMER = {'기획재정부': '재정경제부'}
 
 
@@ -80,7 +80,12 @@ ALL_TITLES = '국세청'
 POLICY = 'tax-admrul-v1-no-customs'
 # Scope edition, added to manifest and index. POLICY is unchanged so caches and
 # readers keep working; verify accepts any value or none (older assets).
-SCOPE = 'nts-all+mofe-keywords-3'
+SCOPE = 'nts-all+mofe-keywords-3+extra-list-1'
+EXTRA_LIST = Path(__file__).resolve().parents[1] / 'scripts/admrul_extra.json'
+EXTRA_LIST_INVALID = 'ADMRUL_EXTRA_LIST_INVALID'
+EXTRA_ROW_INVALID = 'ADMRUL_EXTRA_ROW_INVALID'
+EXTRA_NOT_FOUND = 'ADMRUL_EXTRA_NOT_FOUND'
+EXTRA_AMBIGUOUS = 'ADMRUL_EXTRA_AMBIGUOUS'
 FILE_LIMIT = 8 * 1024 * 1024
 NOTICE = '법원·납세자를 직접 구속하지 않을 수 있음'
 NOT_YET_EFFECTIVE = 'NOT_YET_EFFECTIVE'
@@ -99,7 +104,32 @@ class CatalogDuplicate(ValueError):
         self.details = details
 
 
-def duplicate_kind(group):
+def load_extra_titles(*, required=False):
+    try:
+        data = strict_json(EXTRA_LIST.read_bytes())
+    except FileNotFoundError:
+        if not required:
+            return ()
+        raise ValueError(EXTRA_LIST_INVALID) from None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError(EXTRA_LIST_INVALID) from None
+    if (not isinstance(data, dict) or set(data) != {'source', 'items'}
+            or not isinstance(data['source'], str) or not data['source'].strip()
+            or not isinstance(data['items'], list) or not data['items']):
+        raise ValueError(EXTRA_LIST_INVALID)
+    titles = {}
+    for item in data['items']:
+        if (not isinstance(item, dict) or set(item) != {'title', 'linked', 'why'}
+                or not isinstance(item['title'], str) or not item['title'].strip()
+                or item['title'] in titles or not isinstance(item['why'], str) or not item['why'].strip()
+                or not isinstance(item['linked'], list) or not item['linked']
+                or any(not isinstance(name, str) or not name.strip() for name in item['linked'])):
+            raise ValueError(EXTRA_LIST_INVALID)
+        titles[item['title']] = None
+    return tuple(titles)
+
+
+def duplicate_kind(group, extra_titles=()):
     """None for the one accepted pair: in force + not yet effective edition of one rule."""
     if len(group) > 2:
         return 'more_than_two'
@@ -116,18 +146,19 @@ def duplicate_kind(group):
         return 'effective_effective'
     if a['소관부처명'] != b['소관부처명']:
         return 'pending_effective_mismatch'
-    if a['행정규칙종류'] != b['행정규칙종류'] and not (exclusion(a) and exclusion(b)):
+    if (a['행정규칙종류'] != b['행정규칙종류']
+            and not (exclusion(a, extra_titles) and exclusion(b, extra_titles))):
         return 'pending_effective_mismatch'
     return None
 
 
-def check_duplicates(rows):
-    """Judge repeated 행정규칙IDs after every page of both ministries was read."""
+def check_duplicates(rows, extra_titles=()):
+    """Judge repeated 행정규칙IDs after all pages for a selection were read."""
     groups = {}
     for row in rows:
         groups.setdefault(row['행정규칙ID'], []).append(row)
     repeated = {i: g for i, g in groups.items() if len(g) > 1}
-    kinds = {i: duplicate_kind(g) for i, g in repeated.items()}
+    kinds = {i: duplicate_kind(g, extra_titles) for i, g in repeated.items()}
     bad = {i: k for i, k in kinds.items() if k}
     if bad:
         detail = {}
@@ -152,14 +183,21 @@ def safe_raw(raw, credential=''):
     return doc
 
 
-def metadata(row):
+def metadata(row, extra_titles=()):
     names = ('행정규칙ID', '행정규칙일련번호', '행정규칙명', '행정규칙종류', '소관부처명', '발령일자', '시행일자')
     if not isinstance(row, dict) or any(not text(row, n) for n in names):
         raise ValueError('ADMRUL_METADATA_MISSING')
     result = {n: text(row, n) for n in names}
     received_kind = row['행정규칙종류']
-    if isinstance(received_kind, str):
-        alias = (current_org(result['소관부처명']), received_kind)
+    org = current_org(result['소관부처명'])
+    if result['행정규칙명'] in extra_titles:
+        if isinstance(received_kind, str) and received_kind.startswith(org) and received_kind[len(org):] in KINDS:
+            result['행정규칙종류'] = received_kind[len(org):]
+        elif received_kind not in KINDS:
+            # Exact match includes whitespace and the current ministry name.
+            result['행정규칙종류'] = received_kind
+    elif isinstance(received_kind, str):
+        alias = (org, received_kind)
         result['행정규칙종류'] = KIND_ALIASES.get(alias, result['행정규칙종류'])
     for n in names[:2]:
         if not re.fullmatch(r'[0-9]{1,20}', result[n]):
@@ -167,21 +205,21 @@ def metadata(row):
     return result
 
 
-def checked_row(row, date):
+def checked_row(row, date, extra_titles=()):
     """Publication gate (details, build, verify): a not-yet-effective rule always fails."""
-    result = metadata(row)
+    result = metadata(row, extra_titles)
     check_date(result['발령일자'], 'admrul publication', date)
     check_date(result['시행일자'], 'admrul effective', date)
     return result
 
 
-def catalog_row(row, date):
+def catalog_row(row, date, extra_titles=()):
     """List-row check. Returns (row, not_yet_effective).
 
     Only the list tolerates a future 시행일자: the row is reported and excluded,
     its body is never requested, and checked_row still blocks it everywhere else.
     """
-    result = metadata(row)
+    result = metadata(row, extra_titles)
     for n in ('발령일자', '시행일자'):
         try:
             check_date(result[n], 'admrul catalog')
@@ -193,16 +231,18 @@ def catalog_row(row, date):
     return result, result['시행일자'] > date
 
 
-def exclusion(row):
+def exclusion(row, extra_titles=()):
     """Scope from 소관부처명·종류·제목 only, so list rows, details, build and verify agree."""
     org = current_org(row['소관부처명'])
+    title = row['행정규칙명']
+    if title in extra_titles:
+        return None if row['행정규칙종류'] in KINDS else 'OUTSIDE_KINDS'
     if org not in ORG:
         return 'OUTSIDE_ORGANIZATIONS'
     if row['행정규칙종류'] not in KINDS:
         return 'OUTSIDE_KINDS'
     if org == ALL_TITLES:
         return None
-    title = row['행정규칙명']
     # Domestic tax administration, not customs/trade remedies; a title naming
     # 국세 as well (e.g. 국세 및 관세 해석 지침) stays in scope. '국세청' alone does not.
     if '관세' in title and '국세' not in title.replace('국세청', ' '):
@@ -234,7 +274,18 @@ def kind_label(value):
     return '그 밖'
 
 
-def parse_page(doc, org, page, date, kind_counts=None):
+def selected_row(row, org, date, extra_titles):
+    item, pending = catalog_row(row, date, extra_titles)
+    item['요청부처'] = org
+    if pending:
+        item[NOT_YET_EFFECTIVE] = True
+        item['현행연혁구분'] = text(row, '현행연혁구분')
+    elif text(row, '현행연혁구분') not in {'현행', '1'}:
+        raise ValueError('ADMRUL_NOT_CURRENT')
+    return item
+
+
+def parse_page(doc, org, page, date, kind_counts=None, extra_titles=()):
     root = doc.get('AdmRulSearch') if isinstance(doc, dict) else None
     if not isinstance(root, dict) or not re.fullmatch(r'\d+', text(root, 'totalCnt')):
         raise ValueError('ADMRUL_CATALOG_SHAPE')
@@ -250,45 +301,169 @@ def parse_page(doc, org, page, date, kind_counts=None):
         if kind_counts is not None and isinstance(r, dict):
             observed = kind_counts['kinds_observed'][org_label(r.get('소관부처명'))]
             observed[kind_label(r.get('행정규칙종류'))] += 1
-        item, pending = catalog_row(r, date)
+        # The org filter can return sub-agencies. Keep them for exclusion and
+        # bind the detail to the requested org code when validating the original.
+        item = selected_row(r, org, date, extra_titles)
         if kind_counts is not None:
             original, normalized = text(r, '행정규칙종류'), item['행정규칙종류']
             if original != normalized:
                 kind_counts['kinds_mapped'][f'{kind_label(original)}→{normalized}'] += 1
-        # The org-code filter also returns the ministry's sub-agencies (e.g. 국세상담센터 under 국세청).
-        # Those rows are kept for exclusion() to list transparently; the detail's 소관부처코드 is
-        # checked against the requested code in validate_raw, so a wrong code never publishes.
-        item['요청부처'] = org
-        if pending:
-            # Not yet effective: the 현행 check is not applied, the observed value is recorded.
-            item[NOT_YET_EFFECTIVE] = True
-            item['현행연혁구분'] = text(r, '현행연혁구분')
-        elif text(r, '현행연혁구분') not in {'현행', '1'}:
-            raise ValueError('ADMRUL_NOT_CURRENT')
         checked.append(item)
     return checked, count
 
 
-def catalog(client, out, date, kind_counts=None):
+def extra_path(title):
+    return 'catalog/extra/' + hashlib.sha256(title.encode('utf-8')).hexdigest()[:16] + '.json'
+
+
+def parse_extra_page(doc, title, date, kinds=None):
+    root = doc.get('AdmRulSearch') if isinstance(doc, dict) else None
+    count = text(root, 'totalCnt')
+    if not re.fullmatch(r'[0-9]{1,3}', count) or int(count) > 100:
+        raise ValueError(EXTRA_ROW_INVALID)
+    value = root.get('admrul', [])
+    rows = [value] if isinstance(value, dict) else value
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ValueError(EXTRA_ROW_INVALID)
+    selected = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get('행정규칙명') != title:
+            continue
+        org, kind = text(row, '소관부처명'), text(row, '행정규칙종류')
+        if kinds is not None:
+            kind_name = kind if re.fullmatch(r'[가-힣 ,·]{1,80}', kind) else kind_label(kind)
+            kinds[org_label(org)][kind_name] += 1
+        selected.append(selected_row(row, org, date, (title,)))
+    return selected
+
+
+def read_catalog_page(out, path, receipt):
+    target = out / path
+    raw = target.read_bytes() if target.is_file() else b''
+    return raw if receipt.get('sha256') == hashlib.sha256(raw).hexdigest() else None
+
+
+def collect_extra_catalog(client, out, date, cached, persist, rows, titles, progress, extra_editions):
+    org_ids = {row['행정규칙ID'] for row in rows}
+    accepted_ids = set(org_ids)
+    failures = Counter()
+    for title in titles:
+        path = extra_path(title)
+        old = cached.get(path, {})
+        raw = read_catalog_page(out, path, old) if old.get('title') == title else None
+        selected = False
+        try:
+            if raw is None:
+                try:
+                    doc, _ = client.get('lawSearch.do', {'target': 'admrul', 'nw': '1', 'search': 1,
+                                                        'query': title, 'display': 100, 'page': 1})
+                except PilotBlocked as exc:
+                    if str(exc) in {'NON_JSON_OR_ERROR_PAGE', 'JSON_OBJECT_REQUIRED'}:
+                        raise ValueError(EXTRA_ROW_INVALID) from None
+                    raise
+                clean, _ = sanitized(doc, getattr(client, 'credential', ''))
+                raw = encode(clean)
+            batch = parse_extra_page(safe_raw(raw, getattr(client, 'credential', '')),
+                                     title, date, progress['extra_kinds'])
+            ids = {row['행정규칙ID'] for row in batch}
+            if not ids:
+                raise ValueError(EXTRA_NOT_FOUND)
+            if len(ids) > 1:
+                raise ValueError(EXTRA_AMBIGUOUS)
+            check_duplicates(batch, (title,))
+            rid = next(iter(ids))
+            if rid in org_ids:
+                progress['extra_already_in_scope'] += 1
+            else:
+                if rid in accepted_ids:
+                    raise ValueError(EXTRA_AMBIGUOUS)
+                rows.extend(batch)
+                accepted_ids.add(rid)
+                extra_editions.update(edition_key(row) for row in batch)
+                selected = True
+            progress['extra_found'] += 1
+        except PilotBlocked:
+            raise
+        except (ValueError, RecursionError) as exc:
+            reason = str(exc)
+            if reason == EXTRA_NOT_FOUND:
+                progress['extra_not_found'].append(title)
+            elif reason == EXTRA_AMBIGUOUS:
+                progress['extra_ambiguous'].append(title)
+            else:
+                reason = EXTRA_ROW_INVALID
+                progress['extra_row_invalid'].append(title)
+            failures[reason] += 1
+            progress['extra_failures'] = dict(failures)
+        if raw is not None:
+            persist(path, raw, title=title, selected=selected)
+
+
+def edition_key(row):
+    return row['행정규칙ID'], row['행정규칙일련번호']
+
+
+def title_search_editions(source, date, titles):
+    """Recover title-only provenance from the same hashed selection evidence.
+
+    A title search can also return a ministry that has an organization catalog.
+    The ministry name alone cannot distinguish the two selection routes.
+    """
+    catalog_path = source / 'catalog.json'
+    if not catalog_path.exists():
+        return set()
+    checkpoint = strict_json(catalog_path.read_bytes())
+    result = set()
+    if checkpoint.get('date') != date or checkpoint.get('policy') != POLICY:
+        return result
+    for receipt in checkpoint['pages']:
+        title = receipt.get('title')
+        if title not in titles or receipt.get('selected') is not True:
+            continue
+        path = extra_path(title)
+        raw = read_catalog_page(source, path, receipt) if receipt.get('path') == path else None
+        if raw is None:
+            raise ValueError(EXTRA_ROW_INVALID)
+        result.update(edition_key(row) for row in parse_extra_page(safe_raw(raw), title, date))
+    return result
+
+
+def catalog(client, out, date, kind_counts=None, *, extra_titles=None, progress=None, extra_editions=None):
     """Replay sanitized selection pages; only detail bytes are law originals."""
     checkpoint = out / 'catalog.json'
     cached = strict_json(checkpoint.read_bytes()) if checkpoint.exists() else {}
-    reuse = cached.get('date') == date and cached.get('policy') == POLICY
+    cached = ({r['path']: r for r in cached['pages']}
+              if cached.get('date') == date and cached.get('policy') == POLICY else {})
     receipts, rows = [], []
+    extra_titles = load_extra_titles(required=True) if extra_titles is None else extra_titles
+    if progress is None:
+        progress = {}
+    progress.update(extra_titles=len(extra_titles), extra_found=0, extra_already_in_scope=0, extra_not_found=[],
+                    extra_ambiguous=[], extra_row_invalid=[], extra_kinds=defaultdict(Counter), extra_failures={})
+    if extra_editions is None:
+        extra_editions = set()
+
+    def persist(path, raw, **selection):
+        target = out / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        receipts.append({'path': path, 'sha256': hashlib.sha256(raw).hexdigest(),
+                         'role': 'sanitized_selection_evidence', **selection})
+        # Persist each page before any subsequent request can hit the budget.
+        save(checkpoint, {'date': date, 'policy': POLICY, 'pages': receipts})
+
     for org, code in ORG.items():
         total, received = None, 0
         for page in range(1, 102):
             path = f'catalog/{code}/{page}.json'
-            old = next((x for x in cached.get('pages', []) if x.get('path') == path), {}) if reuse else {}
-            target = out / path
-            raw = target.read_bytes() if target.exists() else b''
-            if old.get('sha256') != hashlib.sha256(raw).hexdigest():
+            raw = read_catalog_page(out, path, cached.get(path, {}))
+            if raw is None:
                 doc, _ = client.get('lawSearch.do', {'target': 'admrul', 'nw': '1', 'org': code,
                     'search': 1, 'display': 100, 'page': page, 'sort': 'lasc'})
                 clean, _ = sanitized(doc, getattr(client, 'credential', ''))
                 raw = encode(clean)  # selection evidence; never claimed as an original
             doc = safe_raw(raw, getattr(client, 'credential', ''))
-            batch, count = parse_page(doc, org, page, date, kind_counts)
+            batch, count = parse_page(doc, org, page, date, kind_counts, extra_titles)
             # Apply to fresh and cached pages before accepting either ministry.
             # A retired/wrong code must not publish the other ministry alone.
             if count < 10:
@@ -296,12 +471,7 @@ def catalog(client, out, date, kind_counts=None):
             if total is not None and count != total:
                 raise ValueError('ADMRUL_CATALOG_CHANGED')
             total = count
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
-            receipts.append({'path': path, 'sha256': hashlib.sha256(raw).hexdigest(),
-                             'role': 'sanitized_selection_evidence'})
-            # Persist complete pages immediately, including before budget exhaustion.
-            save(checkpoint, {'date': date, 'policy': POLICY, 'pages': receipts})
+            persist(path, raw)
             rows.extend(batch)
             received += len(batch)
             if received == total:
@@ -312,7 +482,8 @@ def catalog(client, out, date, kind_counts=None):
             raise ValueError('ADMRUL_CATALOG_PAGE_LIMIT')
     # Duplicates are judged once both ministries are fully read, so an accepted
     # pair may sit on different pages; every other repeat still fails the list.
-    check_duplicates(rows)
+    check_duplicates(rows, extra_titles)
+    collect_extra_catalog(client, out, date, cached, persist, rows, extra_titles, progress, extra_editions)
     return rows
 
 
@@ -518,20 +689,28 @@ def attachment_row(value):
     return ['안내', '', '\n'.join([ATTACHMENT_ONLY_NOTICE, *lines])]
 
 
-def validate_raw(raw, row, date, credential='', removals=None):
+def validate_raw(raw, row, date, credential='', removals=None, *, extra_titles=(),
+                 title_search=False, observed_codes=None):
     doc = safe_raw(raw, credential)
     service = doc.get('AdmRulService') if isinstance(doc, dict) else None
     if not isinstance(service, dict):
         raise ValueError('ADMRUL_DETAIL_SHAPE')
     basic = service.get('행정규칙기본정보')
-    actual, expected = checked_row(basic, date), checked_row(row, date)
-    if actual != expected or exclusion(actual):
+    actual, expected = checked_row(basic, date, extra_titles), checked_row(row, date, extra_titles)
+    if actual != expected or exclusion(actual, extra_titles):
         raise ValueError('ADMRUL_METADATA_MISMATCH')
     if text(basic, '현행여부') != 'Y':
         raise ValueError('ADMRUL_NOT_CURRENT')
-    requested = row.get('요청부처') or current_org(actual['소관부처명'])
-    if text(basic, '소관부처코드') != ORG.get(requested):
-        raise ValueError('ADMRUL_ORG_CODE_MISMATCH')
+    org_code = text(basic, '소관부처코드')
+    if title_search:
+        if not re.fullmatch(r'[0-9]+', org_code):
+            raise ValueError('ADMRUL_EXTRA_ORG_CODE_INVALID')
+        if observed_codes is not None:
+            observed_codes.setdefault(org_label(actual['소관부처명']), org_code)
+    else:
+        requested = row.get('요청부처') or current_org(actual['소관부처명'])
+        if org_code != ORG.get(requested):
+            raise ValueError('ADMRUL_ORG_CODE_MISMATCH')
     # Guide declares 조문내용, not the normal law's 조문/조문단위 envelope.
     # No guessed dictionary flattening: a different JSON nesting must be reviewed.
     attachment_only = False
@@ -613,8 +792,11 @@ def collect(client, out, date, kind_counts=None):
                    if e.get('reason') == NOT_YET_EFFECTIVE and e.get('previous_edition_dropped')}
     manifest = {'schema': 2, 'policy': POLICY, 'scope': SCOPE, 'date': date, 'status': 'INCOMPLETE',
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
+    progress, extra_editions, observed_codes = {}, set(), {}
     try:
-        rows = catalog(client, out, date, kind_counts)
+        extra_titles = load_extra_titles(required=True)
+        rows = catalog(client, out, date, kind_counts, extra_titles=extra_titles,
+                       progress=progress, extra_editions=extra_editions)
     except DailyLedgerError:
         raise
     except Exception as exc:
@@ -635,6 +817,12 @@ def collect(client, out, date, kind_counts=None):
         manifest['excluded'] = previous.get('excluded', [])
         save(path, manifest)
         return False
+    finally:
+        if progress and (summary := os.environ.get('GITHUB_STEP_SUMMARY')):
+            line = ' '.join(f'{key}={json.dumps(value, ensure_ascii=False, sort_keys=True)}'
+                            for key, value in progress.items())
+            with open(summary, 'a', encoding='utf-8') as stream:
+                stream.write(f'\n`{line}`\n')
     manifest['org_observed'] = public_names(r['소관부처명'] for r in rows)
     for row in rows:
         entry = {'id': row['행정규칙ID'], 'mst': row['행정규칙일련번호'],
@@ -644,7 +832,7 @@ def collect(client, out, date, kind_counts=None):
                  'path': f"raw/{row['행정규칙ID']}/{row['행정규칙일련번호']}.json"}
         # Scope exclusions first, so the not-yet-effective list holds only rules
         # this collection would otherwise publish.
-        reason = exclusion(row) or (NOT_YET_EFFECTIVE if row.get(NOT_YET_EFFECTIVE) else None)
+        reason = exclusion(row, extra_titles) or (NOT_YET_EFFECTIVE if row.get(NOT_YET_EFFECTIVE) else None)
         if reason == NOT_YET_EFFECTIVE:
             entry.update(effective=row['시행일자'], history_class=row['현행연혁구분'])
             # The edition in force is not kept: replaying an un-refetched old
@@ -688,7 +876,9 @@ def collect(client, out, date, kind_counts=None):
             target.write_bytes(raw)  # safe exact original, even when semantic validation fails
             entry.update(sha256=hashlib.sha256(raw).hexdigest(), reused=reuse,
                          collected_at=cached.get('collected_at', stamp()) if reuse else stamp())
-            _, arts = validate_raw(raw, entry['row'], date, getattr(client, 'credential', ''), entry)
+            _, arts = validate_raw(raw, entry['row'], date, getattr(client, 'credential', ''), entry,
+                                   extra_titles=extra_titles, title_search=edition_key(entry['row']) in extra_editions,
+                                   observed_codes=observed_codes)
             entry.update(status='SUCCESS', articles=len(arts))
         except DailyLedgerError:
             raise
@@ -700,6 +890,9 @@ def collect(client, out, date, kind_counts=None):
             budget = reason in BUDGET_REASONS
         manifest['api_calls'] = client.calls
         save(path, manifest)
+    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(summary, 'a', encoding='utf-8') as stream:
+            stream.write('\n`extra_org_codes=' + json.dumps(observed_codes, ensure_ascii=False, sort_keys=True) + '`\n')
     complete = not scope_error and collection_complete(documents)
     manifest['status'] = 'COMPLETE' if complete else 'INCOMPLETE'
     manifest['api_calls'] = client.calls
@@ -741,13 +934,15 @@ def build(source, dest):
     if manifest.get('status') != 'COMPLETE' or not collection_complete(manifest['documents']):
         raise ValueError('ADMRUL_INCOMPLETE_COLLECTION')
     check_date(manifest['date'], 'admrul collection date')
+    extra_titles = load_extra_titles()
+    extra_editions = title_search_editions(source, manifest['date'], extra_titles)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp)
         (stage / 'admrul/docs').mkdir(parents=True)
         entries, seen = {}, set()
         for e in manifest['documents']:
-            row = checked_row(e['row'], manifest['date'])
+            row = checked_row(e['row'], manifest['date'], extra_titles)
             if (e['id'], e['mst'], e['title'], e['path']) != (
                     row['행정규칙ID'], row['행정규칙일련번호'], row['행정규칙명'],
                     f"raw/{e['id']}/{e['mst']}.json") or e['id'] in seen:
@@ -759,7 +954,8 @@ def build(source, dest):
             if hashlib.sha256(raw).hexdigest() != e['sha256']:
                 raise ValueError('ADMRUL_RAW_HASH_MISMATCH')
             marks = {}
-            _, arts = validate_raw(raw, row, manifest['date'], removals=marks)
+            _, arts = validate_raw(raw, e['row'], manifest['date'], removals=marks,
+                                   extra_titles=extra_titles, title_search=edition_key(row) in extra_editions)
             if len(arts) != e['articles']:
                 raise ValueError('ADMRUL_ARTICLE_COUNT_MISMATCH')
             # Recalculated from the exact original; a manifest without these keys predates them.
@@ -803,11 +999,13 @@ def verify(root, merge_meta=False):
     if index.get('schema') != 1 or index.get('policy') != POLICY or not index.get('documents'):
         raise ValueError('ADMRUL_INDEX_INVALID')
     check_date(index['date'].replace('-', ''), 'admrul asset date')
+    extra_titles = load_extra_titles()
     expected, ids, msts, sizes = {index_path}, set(), set(), []
     for group, e in index['documents'].items():
         row = checked_row(dict(zip(('행정규칙ID','행정규칙일련번호','행정규칙명','행정규칙종류','소관부처명','발령일자','시행일자'),
-            (e['id'],e['mst'],e['t'],e['kc'],e['org'],e['pub'].replace('-',''),e['eff'].replace('-','')))), index['date'].replace('-',''))
-        if (e['kc'] not in KINDS or row['행정규칙종류'] != e['kc'] or exclusion(row)
+            (e['id'],e['mst'],e['t'],e['kc'],e['org'],e['pub'].replace('-',''),e['eff'].replace('-','')))),
+            index['date'].replace('-',''), extra_titles)
+        if (e['kc'] not in KINDS or row['행정규칙종류'] != e['kc'] or exclusion(row, extra_titles)
                 or e['id'] in ids or e['mst'] in msts or e['collected'] != index['date']):
             raise ValueError('ADMRUL_ASSET_METADATA')
         if group != f"{e['t']} ({e['org']} {e['kc']} {e['id']})":

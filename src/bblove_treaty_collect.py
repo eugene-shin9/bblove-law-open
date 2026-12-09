@@ -10,7 +10,10 @@ from bblove_law_all import budget_reason, now, save, write_raw
 from bblove_storage import strict_json
 
 
-QUERIES = ('이중과세', '조세', '탈세', '세무')
+LEGACY_QUERIES = ('이중과세', '조세', '탈세', '세무')
+QUERIES = (*LEGACY_QUERIES, '납세', '면세')
+EXEMPTION_QUERY = '면세'
+EXEMPTION_WORDS = ('소득', '운수', '운항', '조세')
 LANGUAGES = {'ko': '010202', 'en': '010203'}
 REFRESH_WEEKDAY = 5  # Saturday, KST
 PAGE_SIZE = 100
@@ -98,7 +101,7 @@ def listing(doc):
         rows = [rows]
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError('TREATY_LIST_ROWS_INVALID')
-    return total, [(serial(row.get(SERIAL)), catalog_row(row)) for row in rows]
+    return total, rows
 
 
 def optional_object(row, key):
@@ -187,8 +190,12 @@ class TreatyCheckpoint:
         if self.active:
             day = date.fromisoformat(self.active['day'])
             totals = self.active['totals']
-            if (tuple(totals) != QUERIES or any(type(n) is not int or n < 0 for n in totals.values())
-                    or not max(totals.values()) <= len(self.ids) <= sum(totals.values())):
+            filtered = self.active.get('exemptions_filtered', 0)
+            if (tuple(totals) not in (LEGACY_QUERIES, QUERIES)
+                    or any(type(n) is not int or n < 0 for n in totals.values())
+                    or type(filtered) is not int or not 0 <= filtered <= totals.get(EXEMPTION_QUERY, 0)
+                    or not max(n - (filtered if q == EXEMPTION_QUERY else 0)
+                               for q, n in totals.items()) <= len(self.ids) <= sum(totals.values()) - filtered):
                 raise ValueError('TREATY_CHECKPOINT_TOTAL_INVALID')
             for sid, row in self.ids.items():
                 serial(sid)
@@ -198,10 +205,13 @@ class TreatyCheckpoint:
         pending = self.catalog['pending']
         if pending:
             day = date.fromisoformat(pending['day'])
-            if self.active and day <= date.fromisoformat(self.active['day']):
-                raise ValueError('TREATY_CHECKPOINT_REFRESH_INVALID')
+            if self.active:
+                previous = date.fromisoformat(self.active['day'])
+                if day < previous or (day == previous and not self.legacy_catalog()):
+                    raise ValueError('TREATY_CHECKPOINT_REFRESH_INVALID')
             for index, (query, entry) in enumerate(pending['queries'].items()):
-                if (query != QUERIES[index] or numeric_count(entry['total']) != entry['total']
+                if (index >= len(QUERIES) or query != QUERIES[index]
+                        or numeric_count(entry['total']) != entry['total']
                         or len(entry['ids']) > entry['total']
                         or (len(entry['ids']) < entry['total'] and
                             (index != len(pending['queries']) - 1 or len(entry['ids']) % PAGE_SIZE))):
@@ -209,6 +219,12 @@ class TreatyCheckpoint:
                 for sid, row in entry['ids'].items():
                     serial(sid)
                     self.validate_row(row)
+                if query == EXEMPTION_QUERY:
+                    filtered = entry.get('filtered')
+                    if (not isinstance(filtered, list)
+                            or any(not isinstance(sid, str) or sid not in entry['ids'] for sid in filtered)
+                            or len(filtered) != len(set(filtered))):
+                        raise ValueError('TREATY_CHECKPOINT_LIST_INVALID')
         for sid, outcome in self.errors.items():
             serial(sid)
             date.fromisoformat(outcome['revision'])
@@ -270,8 +286,12 @@ class TreatyCheckpoint:
                    any(legacy_multilateral_failure(result) for result in self.outcomes(sid).values())
                    for sid in self.ids)
 
+    def legacy_catalog(self):
+        return self.active is not None and tuple(self.active['totals']) == LEGACY_QUERIES
+
     def next_work_day(self, day):
-        if not self.active or self.catalog['pending'] or self.details_pending() or self.run_error_path.exists():
+        if (not self.active or self.legacy_catalog() or self.catalog['pending']
+                or self.details_pending() or self.run_error_path.exists()):
             return day
         refresh = max(day, date.fromisoformat(self.active['day']) + timedelta(days=1))
         refresh += timedelta(days=(REFRESH_WEEKDAY - refresh.weekday()) % 7)
@@ -302,8 +322,8 @@ class TreatyCheckpoint:
         if pending is None:
             if self.active:
                 previous = date.fromisoformat(self.active['day'])
-                if (self.details_pending() or day.weekday() != REFRESH_WEEKDAY
-                        or day <= previous):
+                if (day < previous or (not self.legacy_catalog() and
+                        (self.details_pending() or day.weekday() != REFRESH_WEEKDAY or day == previous))):
                     return
             pending = {'day': day.isoformat(), 'queries': {}}
             self.catalog['pending'] = pending
@@ -316,25 +336,42 @@ class TreatyCheckpoint:
                 doc, _ = client.get('lawSearch.do', {'target': 'trty', 'search': 1, 'query': query,
                                                      'display': PAGE_SIZE, 'page': 1 + len(found) // PAGE_SIZE})
                 total, rows = listing(doc)
-                batch = dict(rows)
+                batch = {serial(row.get(SERIAL)): catalog_row(row) for row in rows}
                 if (entry['total'] not in (None, total) or len(rows) != min(PAGE_SIZE, total - len(found))
                         or len(batch) != len(rows) or batch.keys() & found.keys()):
                     raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
                 entry['total'] = total
                 found.update(batch)
+                if query == EXEMPTION_QUERY:
+                    entry.setdefault('filtered', []).extend(
+                        serial(row.get(SERIAL)) for row in rows
+                        if not any(word in field(row, '조약명') for word in EXEMPTION_WORDS))
                 queries[query] = entry
                 self.save_catalog()
 
         ids = {}
-        for entry in queries.values():
+        filtered = set(queries[EXEMPTION_QUERY]['filtered'])
+        for query, entry in queries.items():
             for sid, row in entry['ids'].items():
                 if sid in ids and ids[sid][:3] != row:
                     raise ValueError('TREATY_LIST_ROW_CONFLICT')
+                if query == EXEMPTION_QUERY and sid in filtered:
+                    continue
                 previous = self.ids.get(sid)
                 revision = previous[3] if previous and previous[:2] == row[:2] else pending['day']
                 ids[sid] = [*row, revision]
+        # A same-day migration can change an edition without changing the raw path.
+        # Invalidate those receipts only after all new list rows have been checked.
+        for sid in ids.keys() & self.ids.keys():
+            old, new = self.ids[sid], ids[sid]
+            if old[3] == new[3] and old[:2] != new[:2]:
+                for lang in LANGUAGES:
+                    self.raw_path(sid, lang).unlink(missing_ok=True)
+                if self.errors.pop(sid, None) is not None:
+                    save(self.errors_path, self.errors)
         self.active = {'day': pending['day'], 'restart': pending.get('restart', 0),
-                       'totals': {q: queries[q]['total'] for q in QUERIES}, 'ids': ids}
+                       'totals': {q: queries[q]['total'] for q in QUERIES}, 'ids': ids,
+                       'exemptions_filtered': len(filtered - ids.keys())}
         self.catalog = {'active': self.active, 'pending': None}
         self.ids = ids
         self.save_catalog()
@@ -454,6 +491,8 @@ class TreatyCheckpoint:
             'remaining': len(self.ids) if self.active else None,
             'catalog_day': self.active['day'] if self.active else None,
             'search_totals': self.active['totals'] if self.active else {},
+            'treaty_query_filtered': {EXEMPTION_QUERY: self.active.get('exemptions_filtered', 0)}
+                                     if self.active and not self.legacy_catalog() else {},
             'search_progress': progress,
             'language_status': {lang: dict.fromkeys(('SUCCESS', 'FAILED', 'EXCLUDED', 'WITHHELD', 'PENDING'), 0)
                                 for lang in LANGUAGES},
