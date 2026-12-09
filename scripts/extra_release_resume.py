@@ -218,7 +218,10 @@ def score(cp, target):
         # Detail counts describe the active catalog. A pending refresh has a
         # different date and may still carry more old documents than its replacement.
         # Within one generation, a privacy decision can remove previously saved originals.
-        return (generation.get('day', ''), generation.get('restart', 0),
+        # The expanded query generation can start on the old active catalog's date.
+        current_scope = int(bool(pending) or not cp.legacy_catalog())
+        return (generation.get('day', ''), current_scope, generation.get('restart', 0),
+                int(pending is None),
                 row['catalog_day'] or '', -retries_left, privacy_decisions, saved, processed, progress, retry_dates)
     return len(seeded_paths(cp)), len(cp.errors), cp.listed, cp.catalog_rows
 

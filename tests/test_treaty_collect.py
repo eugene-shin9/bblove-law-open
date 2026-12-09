@@ -8,7 +8,7 @@ import zipfile
 import test_extra_collect as extra
 from test_extra_collect import CREDENTIAL, Transport, detail, listing, law, raw_bytes
 from bblove_extra_collect import collect
-from bblove_treaty_collect import (LANGUAGES, LENGTH_BINS, MAX_SHAPE_PATHS, MULTILATERAL_ROOT,
+from bblove_treaty_collect import (LANGUAGES, LEGACY_QUERIES, LENGTH_BINS, MAX_SHAPE_PATHS, MULTILATERAL_ROOT,
                                   QUERIES, ROOT, TreatyCheckpoint)
 from collect_extra import main, next_work_day, package, report, summaries, verify
 from extra_release_resume import DISCARD_FILE, latest_release, restore
@@ -73,20 +73,21 @@ class TreatyTests(unittest.TestCase):
         with patch('bblove_treaty_collect.PAGE_SIZE', 1):
             result, requests = self.run_collect([
                 treaty_list(['1'], total=2), treaty_list(['2'], total=2),
-                treaty_list(['2']), treaty_list([]), treaty_list([]),
+                treaty_list(['2']), *query_responses()[2:],
                 korean, english, treaty('2', '한글', field=False),
                 alternate, listing('expc', []), listing('detc', [])
             ])
         self.assertEqual(result, 'DETAILS_ATTEMPTED')
-        self.assertEqual([(r['query'], r['search'], r['page']) for r in requests[:5]],
+        self.assertEqual([(r['query'], r['search'], r['page']) for r in requests[:7]],
                          [('이중과세', '1', '1'), ('이중과세', '1', '2'),
-                          ('조세', '1', '1'), ('탈세', '1', '1'), ('세무', '1', '1')])
-        self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests[5:9]],
+                          ('조세', '1', '1'), ('탈세', '1', '1'), ('세무', '1', '1'),
+                          ('납세', '1', '1'), ('면세', '1', '1')])
+        self.assertEqual([(r['ID'], r['chrClsCd']) for r in requests[7:11]],
                          [(sid, code) for sid in ('1', '2') for code in LANGUAGES.values()])
         self.assertEqual([r['target'] for r in requests[-2:]], ['expc', 'detc'])
         folder = self.root / 'release'
         row = package(self.out, folder, self.root / 'scan')['targets']['trty']
-        self.assertEqual(row['search_totals'], dict(zip(QUERIES, (2, 1, 0, 0))))
+        self.assertEqual(row['search_totals'], dict(zip(QUERIES, (2, 1, 0, 0, 0, 0))))
         self.assertEqual((row['listed'], row['count'], row['english_missing'], row['korean_body_missing']),
                          (2, 2, 1, 1))
         self.assertEqual(row['unexpected_roots'], {'MultiTrtyService': 1})
@@ -231,7 +232,7 @@ class TreatyTests(unittest.TestCase):
         self.assertEqual(self.run_collect([]), ('DETAILS_ATTEMPTED', []))
         self.assertEqual(cp.counts().keys(), {
             'total', 'listed', 'received', 'failed', 'excluded', 'remaining', 'catalog_day',
-            'search_totals', 'search_progress', 'language_status', 'english_missing',
+            'search_totals', 'search_progress', 'treaty_query_filtered', 'language_status', 'english_missing',
             'korean_body_missing', 'unexpected_roots', 'unexpected_shapes', 'privacy_rules',
             'fields', 'korean_body_lengths', 'en_failures',
         })
@@ -375,8 +376,8 @@ class TreatyTests(unittest.TestCase):
         before = datetime(2026, 12, 5, 23, 59, tzinfo=law.KST)
         after = datetime(2026, 12, 6, 0, 0, tzinfo=law.KST)
         self.assertEqual(self.run_collect([*query_responses(['1']), treaty('1', '한글')],
-                                          limit=5, current=before)[0], 'DAILY_CALL_CAP')
-        self.assertEqual(self.run_collect([], limit=5, current=before), ('DAILY_CALL_CAP', []))
+                                          limit=7, current=before)[0], 'DAILY_CALL_CAP')
+        self.assertEqual(self.run_collect([], limit=7, current=before), ('DAILY_CALL_CAP', []))
         folder = self.root / 'partial'
         manifest = package(self.out, folder, self.root / 'scan')
         self.assertFalse(manifest['complete'])
@@ -385,7 +386,7 @@ class TreatyTests(unittest.TestCase):
         sources = restore(other, folder, TAG, verify, summaries)
         self.assertEqual(sources, {'trty': f'Release {TAG}', 'expc': '없음(처음)', 'detc': '없음(처음)'})
         self.assertEqual(restore(other, folder, TAG, verify, summaries)['trty'], '캐시')
-        self.assertEqual(self.run_collect([], limit=5, current=before), ('DAILY_CALL_CAP', []))
+        self.assertEqual(self.run_collect([], limit=7, current=before), ('DAILY_CALL_CAP', []))
         result, requests = self.run_collect([treaty('1', 'English'), listing('expc', []), listing('detc', [])],
                                             limit=3, current=after, out=other)
         self.assertEqual(result, 'DETAILS_ATTEMPTED')
@@ -408,6 +409,74 @@ class TreatyTests(unittest.TestCase):
         self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['2', '2', '3', '3', '4', '4'])
         self.assertTrue(summaries(self.out)['trty']['complete'])
         self.assertEqual(self.run_collect([], current=next_week), ('DETAILS_ATTEMPTED', []))
+
+    def test_exemption_filter_replays_pages_and_preserves_other_query_matches(self):
+        first = treaty_list(['1', '3'], total=3)
+        second = treaty_list(['4'], total=3)
+        first['TrtySearch']['Trty'][0]['조약명'] = '관세 면세 협약'
+        first['TrtySearch']['Trty'][1]['조약명'] = '전시품 면세통관 각서'
+        second['TrtySearch']['Trty'][0]['조약명'] = '국제운수소득 상호면세 각서'
+        monday = SATURDAY.replace(day=7)
+        with patch('bblove_treaty_collect.PAGE_SIZE', 2):
+            reason, _ = self.run_collect([*query_responses(['1'], [], [], [], ['2'])[:-1], first], limit=6)
+            self.assertEqual(reason, 'DAILY_CALL_CAP')
+            cp = TreatyCheckpoint(self.out)
+            pending = cp.catalog['pending']['queries']['면세']
+            self.assertEqual((pending['total'], list(pending['ids']), pending['filtered']), (3, ['1', '3'], ['1', '3']))
+            pending['filtered'].append('9')
+            with self.assertRaisesRegex(ValueError, 'TREATY_CHECKPOINT_LIST_INVALID'):
+                cp.validate()
+            reason, requests = self.run_collect([second,
+                                                 *(treaty(sid, 'Text') for sid in ('1', '2', '4') for _ in LANGUAGES),
+                                                 listing('expc', []), listing('detc', [])], current=monday)
+        self.assertEqual(reason, 'DETAILS_ATTEMPTED')
+        self.assertEqual((requests[0]['query'], requests[0]['page']), ('면세', '2'))
+        self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['1', '1', '2', '2', '4', '4'])
+        cp = TreatyCheckpoint(self.out)
+        self.assertEqual(cp.counts()['treaty_query_filtered'], {'면세': 1})
+        self.assertEqual(cp.active['totals']['면세'], 3)
+
+    def test_legacy_active_refreshes_now_and_keeps_four_completed_pending_queries(self):
+        date = SATURDAY.date().isoformat()
+        active = {'day': date, 'totals': dict.fromkeys(LEGACY_QUERIES, 0), 'ids': {}}
+        monday = SATURDAY.replace(day=7)
+        pending = {'day': monday.date().isoformat(),
+                   'queries': {q: {'total': 0, 'ids': {}} for q in LEGACY_QUERIES}}
+        for folder, unfinished in ((self.out, None), (self.root / 'old-pending', pending)):
+            with self.subTest(pending=unfinished is not None):
+                checkpoint = folder / 'trty/catalog.json'
+                law.save(checkpoint, {'active': active, 'pending': unfinished})
+                self.assertEqual(next_work_day(folder, monday.date()), monday.date())
+                # The first request starts a new list on Monday or resumes the four old pages.
+                reason, requests = self.run_collect([treaty_list([])], limit=1,
+                                                    current=monday, out=folder)
+                self.assertEqual(reason, 'DAILY_CALL_CAP')
+                first_query = '납세' if unfinished else QUERIES[0]
+                self.assertEqual(requests[0]['query'], first_query)
+                tuesday = monday + timedelta(days=1)
+                reason, requests = self.run_collect([*query_responses()[QUERIES.index(first_query) + 1:],
+                                                      listing('expc', []), listing('detc', [])],
+                                                     current=tuesday, out=folder)
+                self.assertEqual(reason, 'DETAILS_ATTEMPTED')
+                self.assertEqual(tuple(TreatyCheckpoint(folder).active['totals']), QUERIES)
+
+    def test_same_day_legacy_migration_replaces_changed_detail_and_wins_on_resume(self):
+        self.run_collect([*query_responses(['1']), treaty('1', 'Old'), treaty('1', 'Old'),
+                          listing('expc', []), listing('detc', [])])
+        cp = TreatyCheckpoint(self.out)
+        cp.active['totals'] = {'이중과세': 1, **dict.fromkeys(LEGACY_QUERIES[1:], 0)}
+        cp.active.pop('exemptions_filtered')
+        cp.save_catalog()
+        release = self.root / 'old'
+        package(self.out, release, self.root / 'old-scan')
+        self.assertEqual(next_work_day(self.out, SATURDAY.date()), SATURDAY.date())
+        changed = treaty_list(['1'], {'1': '20210101'})
+        reason, requests = self.run_collect([changed, *query_responses()[1:],
+                                              treaty('1', 'New'), treaty('1', 'New')])
+        self.assertEqual(reason, 'DETAILS_ATTEMPTED')
+        self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['1', '1'])
+        self.assertEqual(restore(self.out, release, TAG, verify, summaries)['trty'], '캐시')
+        self.assertEqual(TreatyCheckpoint(self.out).raw_path('1', 'ko').read_bytes(), raw_bytes(treaty('1', 'New')))
 
     def test_catalog_start_is_saved_when_ledger_is_already_full(self):
         saturday = SATURDAY.replace(day=12)
@@ -480,7 +549,7 @@ class TreatyTests(unittest.TestCase):
         package(self.out, old, self.root / 'old-scan')
         changed = treaty_list(['1', '2'], {'2': '20210101'})
         result, requests = self.run_collect([changed, *query_responses()[1:], treaty('2', '새 내용')],
-                                            limit=5, current=SATURDAY.replace(day=12))
+                                            limit=7, current=SATURDAY.replace(day=12))
         self.assertEqual(result, 'DAILY_CALL_CAP')
         self.assertEqual(requests[-1]['chrClsCd'], '010202')
         self.assertEqual(summaries(self.out)['trty']['received'], 1)
@@ -530,7 +599,7 @@ class TreatyTests(unittest.TestCase):
 
     def test_release_and_cache_choose_more_per_target_and_bad_sha_prevents_collection(self):
         self.run_collect([*query_responses([]), listing('expc', ['1', '2']), detail('expc', '2')],
-                         limit=6)
+                         limit=8)
         folder = self.root / 'release'
         package(self.out, folder, self.root / 'scan')
         cache = self.root / 'cache'
@@ -557,11 +626,11 @@ class TreatyTests(unittest.TestCase):
         self.run_collect([*query_responses(['1']), treaty('1', '한글'), treaty('1', 'English'),
                           listing('expc', ['1']), detail('expc', '1'),
                           listing('detc', ['1', '2', '3']), detail('detc', '3'),
-                          detail('detc', '2', 전문='')], limit=11)
+                          detail('detc', '2', 전문='')], limit=13)
         folder = self.root / 'release'
         package(self.out, folder, self.root / 'scan')
         other = self.root / 'cache'
-        self.run_collect(query_responses([]), limit=4, current=SATURDAY.replace(day=4), out=other)
+        self.run_collect(query_responses([]), limit=6, current=SATURDAY.replace(day=4), out=other)
         sources = restore(other, folder, TAG, verify, summaries)
         self.assertEqual(sources, dict.fromkeys(('trty', 'expc', 'detc'), f'Release {TAG}'))
         self.assertEqual(summaries(other), summaries(self.out))
@@ -571,7 +640,7 @@ class TreatyTests(unittest.TestCase):
 
     def test_legacy_partial_keeps_raw_without_second_detail_request(self):
         self.run_collect([*query_responses([]), listing('expc', ['1', '2']), detail('expc', '2')],
-                         limit=6)
+                         limit=8)
         folder = self.root / 'release'
         manifest = package(self.out, folder, self.root / 'scan')
         del manifest['resume'], manifest['targets']['trty']

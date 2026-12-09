@@ -368,16 +368,24 @@ def resume_not_needed(manifest, current):
 
 # 대법원규칙(민사소송규칙·가사소송규칙·부동산등기규칙 등): 소장·신청서의 기재사항·첨부서류가 여기 있다.
 COURT_RULE = '대법원규칙'
+NEW_LAW_SLOTS = {'헌법': '법률', '감사원규칙': '시행규칙', '헌법재판소규칙': '시행규칙'}
+
+
+def additional_law_kind(row):
+    kind = row.get('법령구분명') if isinstance(row, dict) else None
+    return kind if isinstance(kind, str) and kind in NEW_LAW_SLOTS else ''
 
 
 def supported(row):
     kind = text(row, '법령구분명')
-    return kind in {'법률', '대통령령', '총리령', '부령', COURT_RULE} or kind.endswith('부령')
+    return (kind in {'법률', '대통령령', '총리령', '부령', COURT_RULE}
+            or bool(additional_law_kind(row)) or kind.endswith('부령'))
 
 
 def collection_category(row):
-    """V1.07 category plus court rules, which V1.07 classifies as '기타'."""
-    return COURT_RULE if text(row, '법령구분명') == COURT_RULE else category(row)
+    """Keep the exact collection categories that V1.07 classifies as '기타'."""
+    kind = text(row, '법령구분명')
+    return COURT_RULE if kind == COURT_RULE else additional_law_kind(row) or category(row)
 
 
 class Client:
@@ -482,8 +490,10 @@ class Client:
             time.sleep(delay)
 
 
-def catalog(client, date):
+def catalog(client, date, progress=None):
     rows, seen, total = [], set(), None
+    observed, rejected = Counter(), Counter()
+    added = dict.fromkeys(NEW_LAW_SLOTS, 0)
     for page in range(1, 1001):
         doc, _ = client.get('lawSearch.do', {'target': 'law', 'nw': '3',
                             'display': 100, 'page': page, 'sort': 'lasc'})
@@ -500,16 +510,32 @@ def catalog(client, date):
             if not re.fullmatch(r'\d{6}', lid) or not mst.isdigit() or lid in seen:
                 raise ValueError('CATALOG_ID_INVALID_OR_DUPLICATE')
             seen.add(lid)
+            kind = text(row, '법령구분명')
+            observed[kind if re.fullmatch(r'[가-힣· ]{1,30}', kind) else '기타'] += 1
             if supported(row):
-                # Reject future/non-current editions instead of silently omitting them.
-                check_date(text(row, '시행일자'), 'catalog', date)
-                check_date(text(row, '공포일자'), 'publication', date)
-                if text(row, '현행연혁코드') not in {'현행', '3'}:
-                    raise ValueError('CATALOG_NOT_CURRENT')
-                if not text(row, '법령명한글', '법령명_한글'):
-                    raise ValueError('CATALOG_TITLE_MISSING')
+                added_kind = additional_law_kind(row)
+                reason = 'CATALOG_DATE_INVALID'
+                try:
+                    check_date(text(row, '시행일자'), 'catalog', date)
+                    check_date(text(row, '공포일자'), 'publication', date)
+                    reason = 'CATALOG_NOT_CURRENT'
+                    if text(row, '현행연혁코드') not in {'현행', '3'}:
+                        raise ValueError(reason)
+                    reason = 'CATALOG_TITLE_MISSING'
+                    if not text(row, '법령명한글', '법령명_한글'):
+                        raise ValueError(reason)
+                except ValueError:
+                    if not added_kind:
+                        raise
+                    rejected[reason] += 1
+                    continue
+                if added_kind:
+                    added[added_kind] += 1
                 rows.append(row)
         if len(seen) == total:
+            if progress is not None:
+                progress.update(law_kinds_added=added, law_kinds_observed=dict(observed),
+                                law_kinds_rejected=dict(rejected))
             return rows, total
         if len(seen) > total or len(batch) != 100:
             raise ValueError('CATALOG_INCOMPLETE')
@@ -521,7 +547,8 @@ def grouping(rows):
             for r in rows if category(r) == '법률'}
     names = set(laws.values())
     result, paths = {}, set()
-    for row in sorted(rows, key=lambda r: text(r, '법령ID')):
+    # Allocate existing paths first, even when a new kind has a lower ID.
+    for row in sorted(rows, key=lambda r: (bool(additional_law_kind(r)), text(r, '법령ID'))):
         title = text(row, '법령명한글', '법령명_한글')
         kind = collection_category(row)
         parent = text(row, '상위법령ID', '상위법령아이디')
@@ -531,7 +558,8 @@ def grouping(rows):
         if group in {'', '.', '..'}:
             raise ValueError('GROUP_NAME_INVALID')
         # A court rule is stored in the rule slot; its exact 법령구분명 stays in the document (kc).
-        slot = {'법률': '법률', '대통령령': '시행령', '총리령·부령': '시행규칙', COURT_RULE: '시행규칙'}[kind]
+        slot = {'법률': '법률', '대통령령': '시행령', '총리령·부령': '시행규칙',
+                COURT_RULE: '시행규칙', **NEW_LAW_SLOTS}[kind]
         if len(group.encode('utf-8')) > 180:
             group = group[:40] + '_' + hashlib.sha1(group.encode('utf-8')).hexdigest()[:10]
         path = f'{group}/{slot}.json'
@@ -1254,7 +1282,9 @@ def collect(client, out, date, *, outcome=None):
             count = previous.get('list_count')
             pages = (count + 99) // 100 if type(count) is int and count > 0 else 60
             daily.reserve(pages)
-        rows, total = catalog(client, date)
+        progress = {}
+        rows, total = catalog(client, date, progress)
+        report_progress(progress)
         groups = grouping(rows)
         manifest['list_count'] = total
         for row in rows:
@@ -1432,6 +1462,14 @@ def main():
     report_collection_exit('COLLECTION_EXIT', ok, outcome['exit_reason'], outcome.get('counts'))
     # Only this invocation's budget outcome qualifies; old manifests cannot hide list failures.
     return 0 if ok or (args.partial_ok and outcome.get('budget_only')) else 1
+
+
+def report_progress(values):
+    if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+        line = ' '.join(f'{key}={json.dumps(value, ensure_ascii=False, sort_keys=True)}'
+                        for key, value in values.items())
+        with open(summary, 'a', encoding='utf-8') as stream:
+            stream.write(f'\n`{line}`\n')
 
 
 def collection_exit_line(label, reason, counts=None):
