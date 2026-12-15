@@ -28,6 +28,29 @@ def extra_detail(item, code):
     return {'AdmRulService': {'행정규칙기본정보': basic, '조문내용': '제1조(목적) 합성 분류 근거.'}}
 
 
+LISTED = (  # (title, list kind, 소관부처명, body form) as the agencies list them
+    ('기술혁신형 중소기업 인증에 관한 고시', '기획재정부고시', '재정경제부', 'paragraph'),
+    ('신용회복목적회사 지정에 관한 고시', '기획재정부고시', '재정경제부', 'attachment'),
+    ('한국표준산업분류', '통계청고시', '국가데이터처', 'attachment'),
+    ('제8차 한국표준직업분류', '통계청고시', '국가데이터처', 'attachment'),
+    ('신기술기업화사업 인정 지침', '산업통상자원부고시', '산업통상부', 'articles'),
+    ('금융기관채권대손인정업무세칙', '금융감독원세칙', '금융감독원', 'articles'),
+)
+LISTED_TITLES = tuple(t for t, *_ in LISTED)
+LISTED_CODES = {'재정경제부': A.ORG['재정경제부'], '국가데이터처': CODE, '산업통상부': '1450000', '금융감독원': '9000001'}
+
+
+def shaped_detail(item, code, shape):
+    """Articles, one paragraph of items, or an attachment only (empty 조문내용)."""
+    detail = extra_detail(item, code)
+    service = detail['AdmRulService']
+    service['조문내용'] = {'articles': '제1조(목적) 합성 목적.\n제2조(정의) 합성 정의.',
+                         'paragraph': '1. 합성 항목\u30002. 합성 절차', 'attachment': ''}[shape]
+    if shape == 'attachment':
+        service['첨부파일'] = {'첨부파일링크': 'http://law.go.kr/flDownload.do?flSeq=1000001', '첨부파일명': '합성 첨부.pdf'}
+    return detail
+
+
 class ExtraFake(Fake):
     def __init__(self, pages, rows=None, details=None):
         super().__init__(rows)
@@ -92,19 +115,83 @@ class ExtraRules(unittest.TestCase):
         self.assertEqual(editions, {A.edition_key(r) for r in (current, pending)})
 
     def test_extra_kind_mapping_is_exact(self):
+        # One prefix at most: none, the current ministry name or its closed former name; then KINDS or 세칙.
         for org, kind, expected in (
             ('통계청', '통계청고시', '고시'), ('통계청', '고시', '고시'),
             ('통계청', '관세청고시', '관세청고시'), ('통계청', '세칙', '세칙'),
             ('통계청', '통계청고시 ', '통계청고시 '),
-            ('산업통상부', '산업통상자원부고시', '산업통상자원부고시'),
+            ('산업통상부', '산업통상자원부고시', '고시'),
             ('산업통상부', '산업통상부고시,재정경제부고시', '산업통상부고시,재정경제부고시'),
-            ('기획재정부', '기획재정부고시', '기획재정부고시'),
+            ('기획재정부', '기획재정부고시', '고시'),
             ('기획재정부', '재정경제부고시', '고시'),
+            ('국가데이터처', '통계청고시', '고시'), ('금융감독원', '금융감독원세칙', '세칙'),
+            ('국가데이터처', '산업통상자원부고시', '산업통상자원부고시'), ('재정경제부', '기획재정부세칙', '세칙'),
+            ('국가데이터처', '통계청지침', '통계청지침'), ('금융감독원', '규정', '규정'), ('국가데이터처', '공고', '공고'),
         ):
             with self.subTest(org=org, kind=kind):
                 parsed = A.metadata(extra_row(org=org, kind=kind), (TITLE,))
                 self.assertEqual(parsed['행정규칙종류'], expected)
-                self.assertEqual(A.exclusion(parsed, (TITLE,)), None if expected in A.KINDS else 'OUTSIDE_KINDS')
+                self.assertEqual(A.exclusion(parsed, (TITLE,)), None if expected in A.EXTRA_KINDS else 'OUTSIDE_KINDS')
+
+    def test_listed_kinds_from_list_and_body_forms(self):
+        for i, (title, kind, org, shape) in enumerate(LISTED):
+            item = extra_row(80 + i, title, org, kind)
+            form = kind[-2:]
+            for body_kind in (form, kind):
+                with self.subTest(title=title, body_kind=body_kind):
+                    listed, _ = A.catalog_row(item, DATE, LISTED_TITLES)
+                    self.assertEqual((listed['행정규칙종류'], A.exclusion(listed, LISTED_TITLES)), (form, None))
+                    detail = shaped_detail({**item, '행정규칙종류': body_kind}, LISTED_CODES[org], shape)
+                    actual, rows = A.validate_raw(A.encode(detail), item, DATE, extra_titles=LISTED_TITLES,
+                                                  title_search=org != '재정경제부')
+                    self.assertEqual(actual, A.checked_row(item, DATE, LISTED_TITLES))
+                    self.assertEqual(rows[0][0], {'articles': '제1조', 'paragraph': '문단1', 'attachment': '안내'}[shape])
+
+    def test_other_titles_keep_the_ministry_rule(self):
+        for kind, org, reason in (('통계청고시', '국가데이터처', 'OUTSIDE_ORGANIZATIONS'),
+                                  ('금융감독원세칙', '금융감독원', 'OUTSIDE_ORGANIZATIONS'),
+                                  ('산업통상자원부고시', '산업통상부', 'OUTSIDE_ORGANIZATIONS'),
+                                  ('기획재정부세칙', '재정경제부', 'OUTSIDE_KINDS'), ('세칙', '국세청', 'OUTSIDE_KINDS')):
+            with self.subTest(kind=kind, org=org):
+                parsed = A.metadata(row(1, org, '합성 다른 세무 고시', kind), LISTED_TITLES)
+                self.assertEqual((parsed['행정규칙종류'], A.exclusion(parsed, LISTED_TITLES)), (kind, reason))
+
+    def test_ministry_catalog_route_takes_the_former_name_kind(self):
+        rows = [extra_row(80 + i, title, org, kind) for i, (title, kind, org, _) in enumerate(LISTED[:2])]
+        doc = {'AdmRulSearch': {'totalCnt': '2', 'page': '1', 'admrul': rows}}
+        counts = {'kinds_observed': A.defaultdict(A.Counter), 'kinds_mapped': A.Counter()}
+        checked, _ = A.parse_page(doc, '재정경제부', 1, DATE, counts, LISTED_TITLES)
+        self.assertEqual([(r['행정규칙종류'], A.exclusion(r, LISTED_TITLES)) for r in checked], [('고시', None)] * 2)
+        self.assertEqual(counts['kinds_mapped'], {'기획재정부고시→고시': 2})
+
+    def test_detail_with_the_former_ministry_name_stays_a_mismatch(self):
+        title, kind, org, shape = LISTED[2]
+        item = extra_row(82, title, org, kind)
+        detail = shaped_detail({**item, '소관부처명': '통계청', '행정규칙종류': '고시'}, LISTED_CODES[org], shape)
+        with self.assertRaisesRegex(ValueError, '^ADMRUL_METADATA_MISMATCH$'):
+            A.validate_raw(A.encode(detail), item, DATE, extra_titles=LISTED_TITLES, title_search=True)
+
+    def test_collect_build_verify_listed_kinds(self):
+        items = [extra_row(80 + i, title, org, kind) for i, (title, kind, org, _) in enumerate(LISTED)]
+        details = {r['행정규칙일련번호']: shaped_detail(r, LISTED_CODES[r['소관부처명']], shape)
+                   for r, (*_, shape) in zip(items, LISTED)}
+        client = ExtraFake({r['행정규칙명']: [r] for r in items}, rows=[row()] + items[:2], details=details)
+        with patch.object(A, 'load_extra_titles', return_value=LISTED_TITLES):
+            self.assertTrue(A.collect(client, self.out, DATE))
+            manifest = json.loads((self.out / 'manifest.json').read_bytes())
+            entries = {e['title']: e for e in manifest['documents']}
+            self.assertEqual({t: (entries[t]['status'], entries[t]['row']['행정규칙종류']) for t in LISTED_TITLES},
+                             {t: ('SUCCESS', k[-2:]) for t, k, _, _ in LISTED})
+            self.assertEqual(manifest['scope'], A.SCOPE)
+            self.assertEqual(A.build(self.out, self.dest)['documents'], 7)
+            meta(self.dest)
+            self.assertEqual(A.verify(self.dest, merge_meta=True)['documents'], 7)
+            index = json.loads((self.dest / 'admrul/index.json').read_bytes())
+            self.assertIn('금융기관채권대손인정업무세칙 (금융감독원 세칙 185)', index['documents'])
+        # The same 세칙 group in a Release of a title outside the list is refused.
+        with patch.object(A, 'load_extra_titles', return_value=LISTED_TITLES[:5]):
+            with self.assertRaisesRegex(ValueError, 'ADMRUL_ASSET_METADATA'):
+                A.verify(self.dest)
 
     def test_collect_build_verify_title_search_without_catalog_ministry_code(self):
         item = extra_row()
