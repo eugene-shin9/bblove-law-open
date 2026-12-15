@@ -1399,13 +1399,14 @@ class Scope(unittest.TestCase):
         raw, dest = self.root / 'raw', self.root / 'assets'
         self.assertTrue(A.collect(Fake(self.rows()), raw, DATE))
         m = json.loads((raw / 'manifest.json').read_text(encoding='utf-8'))
-        self.assertEqual((m['policy'], m['scope']), ('tax-admrul-v1-no-customs', 'nts-all+mofe-keywords-3+extra-list-1'))
+        self.assertEqual((m['policy'], m['scope']), ('tax-admrul-v1-no-customs', 'nts-all+mofe-keywords-3+extra-list-2'))
         A.build(raw, dest)
         path = dest / 'admrul/index.json'
         index = json.loads(path.read_text(encoding='utf-8'))
         self.assertEqual((index['policy'], index['scope']), (A.POLICY, A.SCOPE))
         expected = A.verify(dest)
-        for value in ('missing', 'other-scope', None):
+        # The previous scope value (a Release published before this scope) verifies as well.
+        for value in ('missing', 'other-scope', None, 'nts-all+mofe-keywords-3+extra-list-1'):
             changed = dict(index)
             if value == 'missing':
                 changed.pop('scope')
@@ -1438,7 +1439,7 @@ class Scope(unittest.TestCase):
         self.assertTrue(A.collect(client, raw, DATE))
         helper = NotYetEffective()
         out, summary = helper.run_script(helper.workflow_script('Progress'), work)
-        expected = ('scope=nts-all+mofe-keywords-3+extra-list-1 docs_by_org={"국세청": 5, "기획재정부": 1, "재정경제부": 5} '
+        expected = ('scope=nts-all+mofe-keywords-3+extra-list-2 docs_by_org={"국세청": 5, "기획재정부": 1, "재정경제부": 5} '
                     'excluded_by_reason={"CUSTOMS_EXCLUDED": 1, "NO_TAX_KEYWORD": 3, "OUTSIDE_KINDS": 5}')
         self.assertIn(f'::notice title=admrul 범위::{expected}', out)
         self.assertIn(f'`{expected}`', summary)
@@ -1568,7 +1569,7 @@ class MofeNarrow(unittest.TestCase):
             client = Fake(rows)
             self.assertTrue(A.collect(client, raw, DATE))
             m = json.loads((raw / 'manifest.json').read_text(encoding='utf-8'))
-            self.assertEqual(m['scope'], 'nts-all+mofe-keywords-3+extra-list-1')
+            self.assertEqual(m['scope'], 'nts-all+mofe-keywords-3+extra-list-2')
             reasons = {e['title']: e['reason'] for e in m['excluded']}
             self.assertTrue(all(reasons.get(t) == 'NO_TAX_KEYWORD' for t in self.DROPPED))
             self.assertEqual({e['title'] for e in m['documents']}, set(self.KEPT[:4]) | {'국세청 세무조사 시행세칙'})
