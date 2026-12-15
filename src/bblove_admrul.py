@@ -57,6 +57,12 @@ def public_names(names):
     """Ministry names only (Hangul, short) for progress reports; nothing else is echoed."""
     return sorted(n for n in set(names) if re.fullmatch(r'[가-힣]{2,20}', n))[:20]
 KINDS = {'훈령', '예규', '고시'}
+# Kinds a listed title (scripts/admrul_extra.json) may have: KINDS and '세칙' (금융감독원세칙), the only other kind
+# the listed titles have (2026-12-14 Release). Closed: 지침·규정·공고 stay OUTSIDE_KINDS.
+EXTRA_KINDS = KINDS | {'세칙'}
+# Former ministry names a listed title's kind may still start with, by current 소관부처명. Kind prefixes only:
+# FORMER (ministry scope) is unchanged. 금융감독원 kept its name.
+EXTRA_KIND_FORMER = {'재정경제부': ('기획재정부',), '국가데이터처': ('통계청',), '산업통상부': ('산업통상자원부',)}
 KIND_ALIASES = {
     ('국세청', '국세청훈령'): '훈령',
     ('국세청', '국세청예규'): '예규',
@@ -80,7 +86,7 @@ ALL_TITLES = '국세청'
 POLICY = 'tax-admrul-v1-no-customs'
 # Scope edition, added to manifest and index. POLICY is unchanged so caches and
 # readers keep working; verify accepts any value or none (older assets).
-SCOPE = 'nts-all+mofe-keywords-3+extra-list-1'
+SCOPE = 'nts-all+mofe-keywords-3+extra-list-2'
 EXTRA_LIST = Path(__file__).resolve().parents[1] / 'scripts/admrul_extra.json'
 EXTRA_LIST_INVALID = 'ADMRUL_EXTRA_LIST_INVALID'
 EXTRA_ROW_INVALID = 'ADMRUL_EXTRA_ROW_INVALID'
@@ -183,6 +189,17 @@ def safe_raw(raw, credential=''):
     return doc
 
 
+def extra_kind(received, org):
+    """A listed title's kind: the received value less one prefix (none, the current 소관부처명 or one of its
+    EXTRA_KIND_FORMER names) when the rest is in EXTRA_KINDS; else None. Exact match includes whitespace."""
+    if not isinstance(received, str):
+        return None
+    for prefix in ('', org, *EXTRA_KIND_FORMER.get(org, ())):
+        if received.startswith(prefix) and received[len(prefix):] in EXTRA_KINDS:
+            return received[len(prefix):]
+    return None
+
+
 def metadata(row, extra_titles=()):
     names = ('행정규칙ID', '행정규칙일련번호', '행정규칙명', '행정규칙종류', '소관부처명', '발령일자', '시행일자')
     if not isinstance(row, dict) or any(not text(row, n) for n in names):
@@ -191,11 +208,9 @@ def metadata(row, extra_titles=()):
     received_kind = row['행정규칙종류']
     org = current_org(result['소관부처명'])
     if result['행정규칙명'] in extra_titles:
-        if isinstance(received_kind, str) and received_kind.startswith(org) and received_kind[len(org):] in KINDS:
-            result['행정규칙종류'] = received_kind[len(org):]
-        elif received_kind not in KINDS:
-            # Exact match includes whitespace and the current ministry name.
-            result['행정규칙종류'] = received_kind
+        # Anything else keeps the received value, so exclusion() gives OUTSIDE_KINDS.
+        kind = extra_kind(received_kind, org)
+        result['행정규칙종류'] = received_kind if kind is None else kind
     elif isinstance(received_kind, str):
         alias = (org, received_kind)
         result['행정규칙종류'] = KIND_ALIASES.get(alias, result['행정규칙종류'])
@@ -236,7 +251,7 @@ def exclusion(row, extra_titles=()):
     org = current_org(row['소관부처명'])
     title = row['행정규칙명']
     if title in extra_titles:
-        return None if row['행정규칙종류'] in KINDS else 'OUTSIDE_KINDS'
+        return None if row['행정규칙종류'] in EXTRA_KINDS else 'OUTSIDE_KINDS'
     if org not in ORG:
         return 'OUTSIDE_ORGANIZATIONS'
     if row['행정규칙종류'] not in KINDS:
@@ -1005,7 +1020,8 @@ def verify(root, merge_meta=False):
         row = checked_row(dict(zip(('행정규칙ID','행정규칙일련번호','행정규칙명','행정규칙종류','소관부처명','발령일자','시행일자'),
             (e['id'],e['mst'],e['t'],e['kc'],e['org'],e['pub'].replace('-',''),e['eff'].replace('-','')))),
             index['date'].replace('-',''), extra_titles)
-        if (e['kc'] not in KINDS or row['행정규칙종류'] != e['kc'] or exclusion(row, extra_titles)
+        if (e['kc'] not in (EXTRA_KINDS if e['t'] in extra_titles else KINDS) or row['행정규칙종류'] != e['kc']
+                or exclusion(row, extra_titles)
                 or e['id'] in ids or e['mst'] in msts or e['collected'] != index['date']):
             raise ValueError('ADMRUL_ASSET_METADATA')
         if group != f"{e['t']} ({e['org']} {e['kc']} {e['id']})":
