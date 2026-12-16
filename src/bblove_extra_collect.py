@@ -219,7 +219,7 @@ def object_at(doc, key):
     return value
 
 
-def list_page(doc, schema, stats):
+def list_page(doc, schema, stats, *, known=None):
     root = object_at(doc, schema.list_root)
     total = numeric_count(root.get('totalCnt'))
     rows = root.get(schema.rows, [])
@@ -230,6 +230,15 @@ def list_page(doc, schema, stats):
     entries = []
     for row in rows:
         row = row if isinstance(row, dict) else {}
+        if known is not None:
+            try:
+                key_id = serial(row.get(schema.serial))
+            except ValueError:
+                stats['list_serial_invalid'] += 1
+                continue
+            if key_id in known:
+                continue
+            known.add(key_id)
         if any(not isinstance(row.get(key), str) or not row[key].strip()
                for key in (schema.number, schema.title)):
             stats['list_row_invalid'] += 1
@@ -304,6 +313,23 @@ class Checkpoint:
             catalog = strict_json(self.catalog_path.read_bytes())
             self.total, self.page, self.ids = (catalog[k] for k in ('total', 'page', 'ids'))
         self.stats = read_diagnostics(catalog)
+        self.refresh = dict(catalog_checked=None, catalog_new_ids=0, catalog_observed_total=None)
+        self.scan_day, self.pages, self.cursor = None, 0, 1
+        if 'refresh' in catalog:
+            state = catalog['refresh']
+            if not isinstance(state, dict) or not {'day', 'pages', 'cursor', *self.refresh} <= state.keys():
+                raise ValueError('EXTRA_CHECKPOINT_INVALID')
+            self.scan_day = canonical_day(state['day'])
+            self.pages, self.cursor = state['pages'], state['cursor']
+            self.refresh = {k: state[k] for k in self.refresh}
+            if self.refresh['catalog_checked'] is not None:
+                canonical_day(self.refresh['catalog_checked'])
+            if (type(self.pages) is not int or not 0 <= self.pages <= 5
+                    or type(self.cursor) is not int or self.cursor < 1):
+                raise ValueError('EXTRA_CHECKPOINT_INVALID')
+            self.refresh['catalog_new_ids'] = numeric_count(self.refresh['catalog_new_ids'])
+            if self.refresh['catalog_observed_total'] is not None:
+                numeric_count(self.refresh['catalog_observed_total'])
         if self.total is not None:
             if (self.total != numeric_count(self.total) or self.catalog_rows > self.total
                     or self.page != 1 + (self.catalog_rows + PAGE_SIZE - 1) // PAGE_SIZE):
@@ -339,6 +365,8 @@ class Checkpoint:
         return self.total is not None and self.catalog_rows == self.total
 
     def save_catalog(self, **pending):
+        if self.scan_day:
+            pending['refresh'] = dict(self.refresh, day=self.scan_day, pages=self.pages, cursor=self.cursor)
         save_manifest(self.catalog_path, {'total': self.total, 'page': self.page, 'ids': self.ids,
                                           **self.stats, **pending})
         self.pending_detail = pending.get('pending_detail_date_missing')
@@ -450,6 +478,38 @@ class Checkpoint:
                 self.page += 1
             self.save_catalog()
 
+    def refresh_catalog(self, client, day):
+        today = day.isoformat()
+        if not self.listed or self.refresh['catalog_checked'] == today:
+            return
+        if self.scan_day != today:
+            if self.refresh['catalog_checked'] == self.scan_day:
+                self.cursor = 1
+            self.scan_day, self.pages = today, 0
+            self.refresh['catalog_new_ids'] = 0
+        schema = SCHEMAS[self.target]
+        while self.pages < 5:
+            # Reserve before I/O. Retry the same offset after an interrupted request.
+            self.pages += 1
+            self.save_catalog()
+            doc, _ = client.get('lawSearch.do', {'target': self.target, 'sort': schema.sort,
+                                                'page': self.cursor, 'display': PAGE_SIZE}, attempts=1)
+            stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
+            observed, count, entries = list_page(doc, schema, stats, known=set(self.ids))
+            self.ids.update(entries)
+            self.stats = stats
+            self.total = self.catalog_rows
+            self.page = 1 + (self.total + PAGE_SIZE - 1) // PAGE_SIZE
+            self.refresh['catalog_observed_total'] = observed
+            self.refresh['catalog_new_ids'] += len(entries)
+            self.cursor += 1
+            if ((self.cursor - 1) * PAGE_SIZE >= observed
+                    or (not entries and observed <= self.total and (count or self.cursor > 2))):
+                self.refresh['catalog_checked'] = today
+            self.save_catalog()
+            if self.refresh['catalog_checked'] == today:
+                break
+
     def fetch_details(self, client, day, run):
         # A legacy release has raw documents but no source catalog or outcome IDs.
         # Reconcile the recovered documents against the new list before spending detail calls.
@@ -510,7 +570,7 @@ class Checkpoint:
                 'excluded': excluded, 'retry_pending': len(self.retries),
                 'failed_reasons': dict(sorted(reasons.items())),
                 'remaining': None if self.total is None else self.total - received - failed - excluded,
-                **self.stats}
+                **self.stats, **self.refresh}
 
 
 def open_checkpoint(out, target):
@@ -526,13 +586,33 @@ def collect(client, out, day=None, *, attempts=None, stopped=None):
     if stopped is not None:
         run.stopped = stopped
     reason = None
+    for target in SCHEMAS:
+        if target not in TARGETS:
+            continue
+        before = client.metrics() if attempts is not None else None
+        try:
+            open_checkpoint(out, target).refresh_catalog(client, day)
+        except (ValueError, RecursionError) as exc:
+            if reason := budget_reason(exc):
+                return reason
+            raise
+        finally:
+            if before is not None:
+                attempts[target] = {'list': client.metrics().get('catalog_request_attempts', 0)
+                                    - before.get('catalog_request_attempts', 0), 'detail': 0}
     for target in TARGETS:
         checkpoint = open_checkpoint(out, target)
         before = client.metrics() if attempts is not None else None
         if target == 'trty':
             checkpoint.clear_run_error()
         try:
-            checkpoint.fetch_catalog(client)
+            if target == 'trty' or not checkpoint.listed:
+                checkpoint.fetch_catalog(client)
+                if target != 'trty' and checkpoint.listed:
+                    checkpoint.scan_day = day.isoformat()
+                    checkpoint.refresh['catalog_checked'] = checkpoint.scan_day
+                    checkpoint.refresh['catalog_observed_total'] = checkpoint.total
+                    checkpoint.save_catalog()
             if target == 'trty':
                 checkpoint.fetch_details(client)
             else:
@@ -547,7 +627,7 @@ def collect(client, out, day=None, *, attempts=None, stopped=None):
             if before is not None:
                 after = client.metrics()
                 attempts[target] = {
-                    kind: after.get(key, 0) - before.get(key, 0)
+                    kind: attempts.get(target, {}).get(kind, 0) + after.get(key, 0) - before.get(key, 0)
                     for kind, key in (('list', 'catalog_request_attempts'), ('detail', 'detail_request_attempts'))
                 }
     run.finish(out, day)
