@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Prepare/finalize deltas and recover attested metadata; never dispatch or publish."""
 import argparse
+import hashlib
+import shutil
+import tarfile
 import json
 import os
 from pathlib import Path
@@ -11,7 +14,7 @@ import tempfile
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]/'src'), str(Path(__file__).resolve().parent)]
 from bblove_fulltext_delta import KIND, TAG_PATTERN, validate_manifest, verify_delta, committed_snapshot
 from bblove_law_all import save
-from bblove_storage import strict_json, digest
+from bblove_storage import strict_json
 from package_precedents import package, release_tag
 
 REPO='eugene-shin9/bblove-law-open'
@@ -58,44 +61,176 @@ def gh(args):
     return p.stdout
 
 
-def recover(cache, execute=gh):
-    cache=Path(cache)
-    if cache.exists():
-        m=strict_json(cache.read_bytes())
-        if m.get('format_version')==1:
-            cache.unlink()  # v1 has never been operational; intentionally start afresh.
-            return 'EMPTY'
-        validate_manifest(m)
+def releases(execute, pattern):
+    pages = json.loads(execute(['api', '--paginate', '--slurp', f'repos/{REPO}/releases?per_page=100']))
+    rows = [r for page in pages for r in page if not r.get('draft') and not r.get('prerelease')
+            and re.fullmatch(pattern, r.get('tag_name', ''))]
+    return [r['tag_name'] for r in sorted(rows, key=lambda r: r.get('published_at') or r.get('created_at', ''),
+                                         reverse=True)]
+
+
+def asset(execute, folder, tag, name, info=None):
+    path = folder / name
+    execute(['release', 'download', tag, '-R', REPO, '--pattern', name, '--dir', str(folder)])
+    execute(['attestation', 'verify', str(path), '-R', REPO, '--signer-workflow',
+             REPO + '/.github/workflows/collect-precedents.yml'])
+    if info is not None:
+        with path.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != info['files'][name]['sha256']:
+                raise ValueError('RECOVERY_HASH')
+    return path
+
+
+def unpack(execute, folder, tag, info, root):
+    names = sorted(n for n in info['files'] if re.fullmatch(re.escape(root) + r'\.tar\.gz\.part-\d+', n))
+    if not names or names != [f'{root}.tar.gz.part-{i:02d}' for i in range(len(names))]:
+        raise ValueError('RECOVERY_PARTS')
+    with tempfile.TemporaryFile() as joined:
+        for name in names:
+            part = asset(execute, folder, tag, name, info)
+            with part.open('rb') as stream:
+                shutil.copyfileobj(stream, joined)
+            part.unlink()
+        joined.seek(0)
+        with tarfile.open(fileobj=joined, mode='r:gz') as archive:
+            for item in archive:
+                if (not (item.isfile() or item.isdir()) or '..' in Path(item.name).parts
+                        or not (item.name == root or item.name.startswith(root + '/'))):
+                    raise ValueError('RECOVERY_MEMBER')
+                archive.extract(item, folder, filter='data')
+    return folder / root
+
+
+def recover_summary(out, execute=gh):
+    from bblove_precedent_collect import verify_cache
+    out = Path(out)
+    path = out / 'manifest.json'
+    if not path.exists() and not any((out / name).exists() for name in ('summaries', 'pages')):
+        return 'EMPTY'
+    try:
+        verify_cache(out, strict_json(path.read_bytes()))
         return 'CACHE'
-    pages=json.loads(execute(['api','--paginate','--slurp',f'repos/{REPO}/releases?per_page=100']))
-    rows=[r for page in pages for r in page]
-    rows=[r for r in rows if not r.get('draft') and not r.get('prerelease') and re.fullmatch(TAG_PATTERN,r.get('tag_name',''))]
-    if not rows: return 'EMPTY'
-    tag=max(rows,key=lambda r:r.get('published_at') or r.get('created_at',''))['tag_name']
-    with tempfile.TemporaryDirectory() as folder:
-        stage=Path(folder)
-        for name in ('fulltext-manifest.json','release-info.json'):
-            execute(['release','download',tag,'-R',REPO,'--pattern',name,'--dir',folder])
-            execute(['attestation','verify',str(stage/name),'-R',REPO,'--signer-workflow',REPO+'/.github/workflows/collect-precedents.yml'])
-        info=strict_json((stage/'release-info.json').read_bytes())
-        raw=(stage/'fulltext-manifest.json').read_bytes()
-        if info.get('kind')!=KIND or info.get('format_version')!=2 or info.get('delta') is not True or info.get('files',{}).get('fulltext-manifest.json',{}).get('sha256')!=digest(raw):
-            raise ValueError('FULLTEXT_RECOVERY_HASH')
-        manifest=validate_manifest(strict_json(raw))
-        if manifest['previous_tag']!=tag: raise ValueError('FULLTEXT_RECOVERY_TAG')
-        save(cache,manifest)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        pass
+    # A summary release is a self-contained snapshot. Never replace the local call ledger.
+    for tag in releases(execute, r'prec-\d{8}'):
+        with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+            folder = Path(temp)
+            try:
+                info = strict_json(asset(execute, folder, tag, 'release-info.json').read_bytes())
+                if info['kind'] != 'precedent-summary-raw' or info['collected_date'] != tag[5:]:
+                    raise ValueError('SUMMARY_RELEASE_INVALID')
+                raw = asset(execute, folder, tag, 'precedent-manifest.json', info).read_bytes()
+                source = unpack(execute, folder, tag, info, 'precedent-collection')
+                if raw != (source / 'manifest.json').read_bytes() or any(source.glob('daily-calls*')):
+                    raise ValueError('SUMMARY_RELEASE_INVALID')
+                verify_cache(source, strict_json(raw))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError):
+                continue
+            bad = folder / 'quarantine'
+            out.rename(bad)
+            for ledger in bad.glob('daily-calls*'):
+                ledger.rename(source / ledger.name)
+            source.rename(out)
+            return 'RELEASE'
+    raise ValueError('SUMMARY_RECOVERY_FAILED')
+
+
+def recover(cache, execute=gh):
+    cache = Path(cache)
+    if cache.exists():
+        try:
+            m = strict_json(cache.read_bytes())
+            if m.get('format_version') == 1:
+                cache.unlink()
+                return 'EMPTY'
+            validate_manifest(m)
+            return 'CACHE'
+        except (ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            pass
+    tags = releases(execute, TAG_PATTERN)
+    if not tags:
+        if cache.exists():
+            raise ValueError('FULLTEXT_NO_RECOVERY_POINT')
+        return 'EMPTY'
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache.parent) as temp:
+        root = Path(temp)
+        replay = []
+        for index, tag in enumerate(tags):
+            folder = root / tag
+            folder.mkdir()
+            info = strict_json(asset(execute, folder, tag, 'release-info.json').read_bytes())
+            if (info.get('kind') != KIND or info.get('format_version') != 2 or info.get('delta') is not True
+                    or type(info.get('sequence')) is not int or info['sequence'] < 1
+                    or info.get('collected_date') != tag.split('-')[2]
+                    or (info['sequence'] == 1) != (info.get('previous_tag') is None)
+                    or (info['sequence'] > 1 and (index + 1 >= len(tags)
+                                                  or info['previous_tag'] != tags[index + 1]))
+                    or (info['sequence'] == 1 and index + 1 != len(tags))
+                    or (info.get('run_id') and info['run_id'] != tag.split('-')[3][1:])
+                    or (replay and (replay[-1][2]['previous_tag'] != tag
+                                    or replay[-1][2]['sequence'] != info['sequence'] + 1))):
+                raise ValueError('FULLTEXT_RECOVERY_CHAIN')
+            try:
+                path = asset(execute, folder, tag, 'fulltext-manifest.json', info)
+                manifest = validate_manifest(strict_json(path.read_bytes()))
+                if (manifest['previous_tag'] != tag or manifest['sequence'] != info['sequence']
+                        or manifest['date'] != info['collected_date']):
+                    raise ValueError('FULLTEXT_RECOVERY_TAG')
+                break
+            except (ValueError, TypeError, AttributeError, KeyError, OSError):
+                source = unpack(execute, folder, tag, info, 'fulltext-delta')
+                delta = verify_delta(source)
+                if (delta['sequence'], delta['previous_tag'], delta['date']) != (
+                        info['sequence'], info.get('previous_tag'), info['collected_date']):
+                    raise ValueError('FULLTEXT_RECOVERY_CHAIN')
+                replay.append((source, tag, delta))
+        else:
+            raise ValueError('FULLTEXT_NO_RECOVERY_POINT')
+        if replay:
+            from bblove_fulltext_delta import delta_manifest
+            changed, removed = set(), {}
+            stage = root / 'replay'
+            for source, tag, delta in reversed(replay):
+                for sid, meta in delta['documents'].items():
+                    changed.add(sid)
+                    removed.pop(sid, None)
+                    manifest['documents'][sid] = dict(meta, status='STAGED')
+                    dest = stage / 'prec' / (sid + '.json')
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source / 'prec' / dest.name, dest)
+                for item in delta['withdrawn']:
+                    sid = item['id']
+                    changed.discard(sid)
+                    (stage / 'prec' / (sid + '.json')).unlink(missing_ok=True)
+                    removed[sid] = item
+                    manifest['documents'][sid] = dict(status='EXCLUDED', reason=item['reason'], checked_date=delta['date'])
+                manifest.update(sequence=delta['sequence'], previous_tag=tag, date=delta['date'])
+            repair = delta_manifest(manifest, sorted(changed), list(removed.values()),
+                                    len(changed) + len(removed), len(removed))
+            save(stage / 'fulltext-delta-manifest.json', repair)
+            verify_delta(stage)
+            stage.rename(cache.parent / 'replay')
+        validate_manifest(manifest)
+        if cache.exists():
+            cache.rename(root / 'quarantine')
+        save(cache, manifest)
     return 'RELEASE'
 
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=('recover','prepare','finalize'))
+    parser.add_argument('mode',choices=('summary','recover','prepare','finalize'))
     parser.add_argument('--cache',type=Path,default=Path('auto/fulltext-collection/fulltext-manifest.json'))
     parser.add_argument('--source',type=Path,default=Path('auto/fulltext-delta/fulltext-delta'))
     parser.add_argument('--dest',type=Path,default=Path('release-fulltext'))
     a=parser.parse_args()
     try:
-        if a.mode=='recover': recover(a.cache)
+        if a.mode=='summary':
+            output(recovered=str(recover_summary('auto/precedent-collection') == 'RELEASE').lower())
+        elif a.mode=='recover':
+            output(recovered=str(recover(a.cache) != 'CACHE').lower())
         elif a.mode=='prepare': prepare(a.source,a.cache,a.dest,os.environ['GITHUB_RUN_ID'],os.environ['GITHUB_RUN_ATTEMPT'])
         else:
             if os.environ.get('SCAN_OUTCOME') != 'success':
