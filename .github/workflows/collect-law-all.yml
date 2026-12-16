@@ -136,6 +136,31 @@ jobs:
       - name: Diagnose RAW after collection
         if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && always()
         run: python scripts/diagnose_law_collection.py --report collection-diagnostics-after.json
+      - name: Build gate (assets are built only to validate the corpus; not published)
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
+        id: build_gate
+        run: python scripts/build_mcp_assets_official.py --out build/assets --report official-assets-report.json
+      - name: Package RAW collection, reports and release-info
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
+        id: package_law
+        run: |
+          mkdir -p release
+          (cd auto && zip -q -r ../release/official-all.zip official-all -x 'official-all/daily-calls.json*' 'official-all/publication-failure.json')
+          (cd release && sha256sum official-all.zip > official-all.zip.sha256)
+          cp official-assets-report.json release/
+          cp auto/official-all/manifest.json release/collection-manifest.json
+          cp auto/official-all/collection-failures.json release/collection-failures.json
+          cp collection-diagnostics-before.json collection-diagnostics-after.json release/
+          python -I scripts/release_info.py --release release --manifest auto/official-all/manifest.json --kind official-law-raw
+          (cd release && sha256sum -- * > SHA256SUMS)
+      - name: Credential scan of the release payload
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
+        env:
+          LAW_OC: ${{ secrets.LAW_OC }}
+        run: python -I scripts/secret_scan.py release auto/official-all
+      - name: Identify failed law bodies before saving the checkpoint
+        if: steps.schedule.outputs.run == 'true' && always() && (steps.build_gate.outcome == 'failure' || steps.package_law.outcome == 'failure')
+        run: python3 src/bblove_law_all.py --record-publication-failure
       - name: Credential scan before caching or uploading anything
         id: scan_raw
         if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && always()
@@ -167,26 +192,6 @@ jobs:
         with:
           path: auto/schedule-state.json
           key: schedule-v1-law-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Build gate (assets are built only to validate the corpus; not published)
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
-        run: python scripts/build_mcp_assets_official.py --out build/assets --report official-assets-report.json
-      - name: Package RAW collection, reports and release-info
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
-        run: |
-          mkdir -p release
-          (cd auto && zip -q -r ../release/official-all.zip official-all -x 'official-all/daily-calls.json*')
-          (cd release && sha256sum official-all.zip > official-all.zip.sha256)
-          cp official-assets-report.json release/
-          cp auto/official-all/manifest.json release/collection-manifest.json
-          cp auto/official-all/collection-failures.json release/collection-failures.json
-          cp collection-diagnostics-before.json collection-diagnostics-after.json release/
-          python -I scripts/release_info.py --release release --manifest auto/official-all/manifest.json --kind official-law-raw
-          (cd release && sha256sum -- * > SHA256SUMS)
-      - name: Credential scan of the release payload
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
-        env:
-          LAW_OC: ${{ secrets.LAW_OC }}
-        run: python -I scripts/secret_scan.py release auto/official-all
       - name: Build provenance attestation
         if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.skip != 'true' && (steps.collect.outputs.complete == 'true' || steps.resume.outputs.publish_only == 'true')
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
