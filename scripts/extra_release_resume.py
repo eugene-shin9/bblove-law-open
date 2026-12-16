@@ -370,6 +370,9 @@ def restore(out, source, tag, verify, summaries, *, classify_release=False):
                     if target in SCHEMAS:
                         for key, default in EXTRA_DIAGNOSTIC_DEFAULTS.items():
                             expected.setdefault(key, default)
+                        expected.setdefault('catalog_checked', None)
+                        expected.setdefault('catalog_observed_total', None)
+                        expected.setdefault('catalog_new_ids', 0)
                         expected.setdefault('retry_pending', 0)
                         failed = expected['failed']
                         expected.setdefault('failed_reasons', {LEGACY_FAILURE_REASON: failed} if failed else {})
