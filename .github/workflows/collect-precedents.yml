@@ -87,22 +87,28 @@ jobs:
           key: fulltext-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             fulltext-v2-
-      - name: Match completed summary and fulltext checkpoints to the receipt
-        id: resume
+      - name: Verify summary inventory and recover from an attested snapshot on corruption
+        id: summary_recover
         if: steps.schedule.outputs.run == 'true'
         env:
-          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
-          FORCE: ${{ env.RECONCILE_ONLY }}
-          SUMMARY_RESTORED_KEY: ${{ steps.summary_restore.outputs.cache-matched-key }}
-          FULLTEXT_RESTORED_KEY: ${{ steps.ft_restore.outputs.cache-matched-key }}
-        run: python3 -I scripts/collection_schedule.py resume-prec prec
-      - name: Recover attested fulltext manifest when cache is absent
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.fulltext != 'true'
+          GH_TOKEN: ${{ github.token }}
+        run: python -I scripts/fulltext_release.py summary
+      - name: Recover attested fulltext manifest when cache is absent or invalid
+        if: steps.schedule.outputs.run == 'true'
         id: ft_recover
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: python -I scripts/fulltext_release.py recover
+      - name: Match completed summary and fulltext checkpoints to the receipt
+        id: resume
+        if: steps.schedule.outputs.run == 'true'
+        env:
+          COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+          FORCE: ${{ env.RECONCILE_ONLY == 'true' || steps.summary_recover.outputs.recovered == 'true' || steps.ft_recover.outputs.recovered == 'true' || steps.ft_recover.outcome != 'success' }}
+          SUMMARY_RESTORED_KEY: ${{ steps.summary_restore.outputs.cache-matched-key }}
+          FULLTEXT_RESTORED_KEY: ${{ steps.ft_restore.outputs.cache-matched-key }}
+        run: python3 -I scripts/collection_schedule.py resume-prec prec
       - name: Restore committee checkpoint
         if: steps.schedule.outputs.run == 'true'
         continue-on-error: true
@@ -145,13 +151,13 @@ jobs:
           python scripts/collect_precedents.py --out auto/precedent-collection --scope all --seconds 18000 --committee --fulltext "${flags[@]}"
       - name: Credential scan before caching or uploading anything
         id: scan_raw
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && always()
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && steps.summary_recover.outcome == 'success' && always()
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/precedent-collection
       - name: Save checkpoint (only after a clean scan)
         id: summary_save
-        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && always() && steps.scan_raw.outcome == 'success'
+        if: steps.schedule.outputs.run == 'true' && steps.resume.outputs.summary == '' && steps.summary_recover.outcome == 'success' && always() && steps.scan_raw.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: auto/precedent-collection
@@ -330,7 +336,7 @@ jobs:
         if: always() && !cancelled() && steps.schedule.outputs.run == 'true'
         env:
           COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
-          FORCE: ${{ env.RECONCILE_ONLY }}
+          FORCE: ${{ env.RECONCILE_ONLY == 'true' || steps.summary_recover.outputs.recovered == 'true' || steps.ft_recover.outputs.recovered == 'true' || steps.ft_recover.outcome != 'success' }}
           SUMMARY_RESTORED_KEY: ${{ steps.summary_restore.outputs.cache-matched-key }}
           FULLTEXT_RESTORED_KEY: ${{ steps.ft_restore.outputs.cache-matched-key }}
           SUMMARY_SAVED_KEY: ${{ steps.summary_save.outcome == 'success' && format('precedent-summary-v2-{0}-{1}', github.run_id, github.run_attempt) || '' }}

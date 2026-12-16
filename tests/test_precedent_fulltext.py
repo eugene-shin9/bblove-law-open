@@ -129,6 +129,7 @@ class FulltextTests(unittest.TestCase):
             self.assertEqual(finalize(checkpoint, stage, 'success', 1, state, tag), 'PUBLISHED')
             self.assertEqual(json.loads(checkpoint.read_text())['documents']['1']['status'], 'PUBLISHED')
 
+    @patch.dict('os.environ', GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1')
     def test_finalize_recovery_and_resume_without_bodies(self):
         with tempfile.TemporaryDirectory() as t:
             root=Path(t);state,calls,out,stage=self.run_collection(root)

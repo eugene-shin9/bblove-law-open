@@ -253,8 +253,19 @@ class GitHubDailyCalls:
                 return None, 0, False, None
             sha = ref['object']['sha']
             obj = self.api('GET', f'tags/{sha}')
-            record = strict_json(obj['message'].encode())
-            calls = ledger_usage(record, day, ceiling)
+            try:
+                record = strict_json(obj['message'].encode())
+                calls = ledger_usage(record, day, ceiling)
+            except (AttributeError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                stamp = datetime.fromisoformat(obj['tagger']['date'].replace('Z', '+00:00'))
+                if stamp.tzinfo is None:
+                    raise ValueError
+                written = stamp.astimezone(KST).date()
+                if written > day:
+                    raise ValueError
+                # A corrupt peer cannot establish any remaining shared allowance.
+                exhausted = ceiling(day) if tag == self.TAG else self.PUBLIC_COMBINED_LIMIT
+                return sha, exhausted if written == day else 0, False, written
             reserved = (record['date'] == day.isoformat()
                         and (obj.get('tagger') or {}).get('name') == RESERVATION_TAGGER)
             return sha, calls, reserved, calendar_date.fromisoformat(record['date'])
@@ -351,6 +362,35 @@ def started_this_week(manifest, current):
         return False
     return (started.tzinfo is not None and
             started.astimezone(KST).date().isocalendar()[:2] == current.date().isocalendar()[:2])
+
+
+FAILURE_RECEIPT = 'publication-failure.json'
+
+
+def failed_bodies(out, manifest):
+    failed = []
+    for entry in manifest.get('documents', []):
+        if entry.get('status') != 'SUCCESS':
+            continue
+        try:
+            _, raw = backfill_raw(out, entry)
+            _, _, warnings = validate_raw(raw, entry['row'], manifest['date'], with_warnings=True,
+                                          fetch=entry.get('fetch'))
+            if warnings != entry.get('warnings', []):
+                raise ValueError('VALIDATION_WARNINGS_MISMATCH')
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            failed.append(entry['id'])
+    return failed
+
+
+def repair_ids(out):
+    receipt = out / FAILURE_RECEIPT
+    if not receipt.exists():
+        return set()
+    state = strict_json(receipt.read_bytes())
+    if state['manifest'] != hashlib.sha256((out / 'manifest.json').read_bytes()).hexdigest():
+        return set()
+    return set(state['ids'])
 
 
 def resume_not_needed(manifest, current):
@@ -1111,7 +1151,7 @@ def collect_entry(client, out, entry, old, date):
         carried, carried_raw = read_carry(sidecar, entry)
         phase = 'RAW_CACHE_READ_FAILED'
         raw = file.read_bytes() if file.exists() else b''
-        reuse = (old.get('path') == entry['path'] and reusable(old, entry['row']) and
+        reuse = (not old.get('force_fetch') and old.get('path') == entry['path'] and reusable(old, entry['row']) and
                  (old.get('status') == 'SUCCESS' or old.get('reason') == 'DETAIL_VALIDATION_FAILED'
                   or old.get('raw_status') in {'SUCCESS', 'DETAIL_VALIDATION_FAILED'}) and
                  old.get('sha256') == hashlib.sha256(raw).hexdigest())
@@ -1119,14 +1159,16 @@ def collect_entry(client, out, entry, old, date):
             for key in ('detail_source', 'fallback_reason', 'dropped_addenda'):
                 entry.pop(key, None)
             phase = 'DETAIL_FETCH_FAILED'
-            replaced = old.get('path') != entry['path'] or not reusable(old, entry['row'])
+            replaced = (old.get('force_fetch') or old.get('path') != entry['path']
+                        or not reusable(old, entry['row']))
             # One request per document. The eflaw answer is already the fallback the old
             # target=law path used for repeal-only bodies, so no second request is made.
             _, fresh = client.get('lawService.do', fetch_params(entry), original=True)
             if credential_markers(fresh):
                 raise ValueError('CREDENTIAL_BEARING_ORIGINAL_NOT_PERSISTED')
             bind_current(fresh, entry)  # a mismatched body is never written
-            old_raw = raw
+            # Never derive carried addenda from a body that failed the publication gate.
+            old_raw = b'' if old.get('force_fetch') else raw
             if old_raw:
                 dropped = dropped_addenda(old_raw, fresh, entry['id'])
                 if dropped is not None:
@@ -1274,6 +1316,9 @@ def collect(client, out, date, *, outcome=None):
     manifest_path = out / 'manifest.json'
     previous = strict_json(manifest_path.read_bytes()) if manifest_path.exists() else {}
     cached = {r['id']: r for r in previous.get('documents', [])}
+    for lid in repair_ids(out):
+        if lid in cached:
+            cached[lid] = dict(cached[lid], force_fetch=True)
     manifest = {'schema': 2, 'date': date, 'started_at': stamp(), 'status': 'INCOMPLETE',
                 'list_count': 0, 'api_calls': 0, 'documents': []}
     try:
@@ -1389,6 +1434,7 @@ def main():
     ap.add_argument('--out', type=Path, default=Path('auto/official-all'))
     ap.add_argument('--partial-ok', action='store_true',
                     help='exit 0 when the run stopped only at a collection budget; next run resumes')
+    ap.add_argument('--record-publication-failure', action='store_true')
     ap.add_argument('--check-resume', action='store_true',
                     help='check the cached manifest without accessing the API or its credential')
     ap.add_argument('--scheduled', action='store_true',
@@ -1406,13 +1452,18 @@ def main():
             print('ADDENDA_CARRY_BACKFILL_FAILED')
             return 1
         return 0
+    if args.record_publication_failure:
+        raw = (args.out / 'manifest.json').read_bytes()
+        save(args.out / FAILURE_RECEIPT, {'manifest': hashlib.sha256(raw).hexdigest(),
+                                         'ids': failed_bodies(args.out, strict_json(raw))})
+        return 0
     if args.check_resume:
         manifest_path = args.out / 'manifest.json'
         manifest = strict_json(manifest_path.read_bytes()) if manifest_path.exists() else {}
         current = now()
         attempt_path = args.out / 'attempt.json'
         attempt = strict_json(attempt_path.read_bytes()) if args.scheduled and attempt_path.exists() else {}
-        if resume_not_needed(manifest, current):
+        if resume_not_needed(manifest, current) and not repair_ids(args.out):
             if args.scheduled:
                 # The workflow already checked for a published Release. Reuse this
                 # checkpoint to retry publication without starting another collection.

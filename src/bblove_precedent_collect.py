@@ -1159,6 +1159,22 @@ def collect_fulltext(client_factory, summary_out, out, deadline, date, clock=tim
     import shutil
     if stage.exists():
         shutil.rmtree(stage)
+    replay = out / 'replay'
+    if replay.exists():
+        from bblove_fulltext_delta import verify_delta
+        repair = verify_delta(replay)
+        if (repair['previous_tag'], repair['sequence']) != (manifest['previous_tag'], manifest['sequence'] + 1):
+            raise ValueError('FULLTEXT_RECOVERY_CHAIN')
+        if fulltext_usage(manifest) > budget:
+            raise ValueError('FULLTEXT_BYTE_BUDGET')
+        manifest.update(date=date, status='PAUSED')
+        save(checkpoint, manifest)
+        repair['date'] = date
+        save(replay / 'fulltext-delta-manifest.json', repair)
+        stage.parent.mkdir(parents=True, exist_ok=True)
+        replay.rename(stage)
+        verify_delta(stage)
+        return 'PAUSED'
     stage.mkdir(parents=True)
     manifest.update(date=date, status='COMPLETE')
     manifest.pop('stop_reason', None)
