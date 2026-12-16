@@ -102,13 +102,16 @@ def unpack(execute, folder, tag, info, root):
 
 
 def recover_summary(out, execute=gh):
-    from bblove_precedent_collect import verify_cache
+    from bblove_precedent_collect import discard_unrecorded, verify_cache
     out = Path(out)
     path = out / 'manifest.json'
     if not path.exists() and not any((out / name).exists() for name in ('summaries', 'pages')):
         return 'EMPTY'
     try:
-        verify_cache(out, strict_json(path.read_bytes()))
+        manifest = strict_json(path.read_bytes())
+        # Only the local checkpoint can contain interrupted writes.
+        discard_unrecorded(out, manifest)
+        verify_cache(out, manifest)
         return 'CACHE'
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
