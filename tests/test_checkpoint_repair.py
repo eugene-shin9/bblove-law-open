@@ -104,6 +104,52 @@ class Repair(unittest.TestCase):
         self.assertFalse(law.collect(capped, self.root, LAW_DATE))
         self.assertEqual(capped.calls, 0)
 
+    def test_summary_interrupted_writes(self):
+        from test_reconciliation import client, DATE, NEXT, manifest
+        self.assets.mkdir()
+        for kind in ('tmp', 'page', 'version'):
+            with self.subTest(kind=kind):
+                out = self.root / kind
+                prec.collect(client(3), out, DATE)
+                recorded = {p: p.read_bytes() for p in out.rglob('*') if p.is_file()}
+                page = manifest(out)['catalogs']['prec']['next_page']
+                leftover = out / {
+                    'tmp': 'summaries/prec/2.json.tmp',
+                    'page': f'pages/prec/{page}.json',
+                    'version': 'summaries/prec/1-r' + 'a' * 64 + '.json',
+                }[kind]
+                leftover.write_bytes(b'{')
+                self.assertEqual(ft.recover_summary(out, self.execute), 'CACHE')
+                self.assertFalse(leftover.exists())
+                for path, data in recorded.items():
+                    self.assertEqual(path.read_bytes(), data)
+                prec.collect(client(3), out, NEXT, incremental=True)
+                prec.verify_cache(out, manifest(out))
+
+    def test_summary_preserves_newer_checkpoint(self):
+        from test_reconciliation import client, DATE, NEXT
+        out = self.summary
+        prec.collect(client(3), out, DATE)
+        package(out, self.assets / ('prec-' + DATE), 'precedent-summary-raw')
+        prec.collect(client(8), out, NEXT, incremental=True)
+        checkpoint = out / 'manifest.json'
+        before = checkpoint.read_bytes()
+        (out / 'summaries/prec/9.json.tmp').write_bytes(b'{')
+        self.assertEqual(ft.recover_summary(out, self.execute), 'CACHE')
+        self.assertEqual(checkpoint.read_bytes(), before)
+        self.assertFalse(self.checked)
+
+    def test_summary_corruption_requires_release(self):
+        prec.collect(FakeClient(), self.summary, DATE)
+        package(self.summary, self.assets / ('prec-' + DATE), 'precedent-summary-raw')
+        for name in ('1.json', 'x.txt'):
+            with self.subTest(name=name):
+                (self.summary / 'summaries/prec' / name).write_bytes(b'{}')
+                with self.assertRaisesRegex(ValueError, 'SUMMARY_RECOVERY_FAILED'):
+                    ft.recover_summary(self.summary, lambda args: '[[]]')
+                self.assertEqual(ft.recover_summary(self.summary, self.execute), 'RELEASE')
+                self.assertEqual(ft.recover_summary(self.summary, self.execute), 'CACHE')
+
     def test_summary_attestation_and_hash(self):
         prec.collect(FakeClient(), self.summary, DATE)
         tag = 'prec-' + DATE
