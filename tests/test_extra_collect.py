@@ -257,7 +257,7 @@ class Extra(unittest.TestCase):
             Checkpoint(self.out, 'expc').fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('expc', [])])))
             today = date(2026, 12, 6)
             with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=today + timedelta(days=1)):
-                self.assertGreater(next_work_day(self.out, today), today)
+                self.assertEqual(next_work_day(self.out, today), today)
 
     def test_date_shape_logging_masks_truncates_and_counts_overflow(self):
         schema = SCHEMAS['expc']
@@ -621,7 +621,7 @@ class Extra(unittest.TestCase):
         law.save(failed.errors_path, {'02': 'FAILED'})
 
         def old_summaries(out):
-            omitted = {*EXTRA_DIAGNOSTIC_DEFAULTS, 'retry_pending', 'failed_reasons'}
+            omitted = {*EXTRA_DIAGNOSTIC_DEFAULTS, 'catalog_checked', 'catalog_new_ids', 'catalog_observed_total', 'retry_pending', 'failed_reasons'}
             return {target: {key: value for key, value in row.items() if key not in omitted}
                     for target, row in summaries(out).items()}
 
@@ -650,6 +650,7 @@ class Extra(unittest.TestCase):
         self.assertEqual(checkpoint.counts()['retry_pending'], 1)
         self.assertFalse((checkpoint.out / 'raw').exists())
 
+    @patch.object(Checkpoint, 'refresh_catalog', lambda *_: None)  # isolate detail retry accounting
     def test_good_response_counts_retry_before_after_and_across_targets(self):
         cases = (
             (['01', '02'], [detail('expc', '02'), {}], [], [], '01'),
@@ -677,6 +678,7 @@ class Extra(unittest.TestCase):
                 self.assertEqual(checkpoint.retries, {})
                 self.assertEqual(json.loads(checkpoint.detail_state_path.read_bytes())['retries'], {})
 
+    @patch.object(Checkpoint, 'refresh_catalog', lambda *_: None)  # isolate detail retry accounting
     def test_third_counted_day_fails_with_last_code_and_no_detail(self):
         self.run_collect([listing('expc', ['01', '02', '03', '04']), {}, detail('expc', '03')],
                          limit=3, day=TODAY)
@@ -693,6 +695,7 @@ class Extra(unittest.TestCase):
         self.assertEqual(checkpoint.counts()['remaining'], 0)
         self.assertEqual(checkpoint.counts()['failed_reasons'], {RETRIES_EXHAUSTED: 1})
 
+    @patch.object(Checkpoint, 'refresh_catalog', lambda *_: None)  # isolate detail retry accounting
     def test_no_response_counts_only_from_third_distinct_outage_day(self):
         history = self.out / OUTAGE_DAYS_FILE
         result, _ = self.run_collect([listing('expc', ['01']), {}], limit=2, day=TODAY)
@@ -770,6 +773,7 @@ class Extra(unittest.TestCase):
         self.assertEqual(json.loads((self.out / OUTAGE_DAYS_FILE).read_bytes()), [TODAY.isoformat()])
         self.assertEqual(Checkpoint(self.out, 'expc').retries, {})
 
+    @patch.object(Checkpoint, 'refresh_catalog', lambda *_: None)  # isolate detail retry accounting
     def test_data_failures_use_only_fixed_codes(self):
         schema = SCHEMAS['detc']
         cp = Checkpoint(self.out, 'detc')
@@ -865,6 +869,7 @@ class Extra(unittest.TestCase):
         self.assertEqual(cp.retries, {})
         self.assertEqual(cp.counts()['failed_reasons'], {'EXTRA_DETAIL_FIELDS_EMPTY': 1})
 
+    @patch.object(Checkpoint, 'refresh_catalog', lambda *_: None)  # isolate detail retry accounting
     def test_interrupted_third_failure_write_keeps_second_attempt(self):
         self.run_collect([listing('expc', ['01', '02', '03']), {}, detail('expc', '02')],
                          limit=3, day=TODAY)
@@ -975,6 +980,45 @@ class Extra(unittest.TestCase):
                     history = 500 if weekday in law.HISTORY_WEEKDAYS else 0
                     self.assertLessEqual(sum(published[day, ledger.TAG + suffix]
                                              for _, suffix, _, _ in schedule) + history, 6900)
+
+
+    def test_daily_refresh_before_details_and_cross_day_resume(self):
+        self.run_collect([listing('expc', ['01']), detail('expc', '01'), listing('detc', [])], day=TODAY)
+        with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=TOMORROW + timedelta(days=5)):
+            self.assertEqual(next_work_day(self.out, TOMORROW), TOMORROW)
+        _, calls = self.run_collect([listing('expc', ['04', '03', '02'], 4), listing('expc', ['01'], 4),
+                                     listing('detc', []), *[detail('expc', i) for i in ('04', '03', '02')]],
+                                    day=TOMORROW)
+        self.assertEqual([r[1] for r in calls[:3]], ['expc', 'expc', 'detc'])
+        self.assertEqual([r[2] for r in calls[3:]], ['04', '03', '02'])
+        row = summaries(self.out)['expc']
+        self.assertEqual((row['catalog_new_ids'], row['total'], row['received']), (3, 4, 4))
+        dest = self.root / 'release'
+        package(self.out, dest, self.root / 'scan')
+        self.out = self.root / 'next'
+        with patch.dict(os.environ, COLLECT_KST_DAY='2026-12-08'):
+            verify(dest)
+            restore(self.out, dest, 'fixture', verify, summaries)
+            _, calls = self.run_collect([listing('expc', ['04', '04'], 2), listing('detc', [])],
+                                        day=TOMORROW + timedelta(days=1))
+        self.assertEqual(len(calls), 2)
+        row = summaries(self.out)['expc']
+        self.assertEqual((row['total'], row['listed'], row['catalog_observed_total']), (4, 4, 2))
+        self.assertIsNone(package(self.out, self.root / 'duplicate', self.root / 'scan2'))
+
+    def test_refresh_failed_wakes_and_late_id(self):
+        self.run_collect([listing('expc', ['01']), detail('expc', '01'), listing('detc', [])], day=TODAY)
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                self.run_collect([listing('expc', ['01'], 2), {}], day=TOMORROW)
+        _, calls = self.run_collect([listing('expc', ['01'], 2), listing('detc', [])], day=TOMORROW)
+        self.assertEqual(len(calls), 2)
+        cp = Checkpoint(self.out, 'expc')
+        self.assertEqual((cp.pages, cp.refresh['catalog_checked']), (5, TODAY.isoformat()))
+        _, calls = self.run_collect([listing('expc', ['01'], 2), listing('expc', ['02'], 2),
+                                     listing('expc', ['01'], 2), listing('detc', []), detail('expc', '02')],
+                                    day=TOMORROW + timedelta(days=1))
+        self.assertEqual(calls[-1][2], '02')
 
 
 if __name__ == '__main__':
