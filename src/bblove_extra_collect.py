@@ -234,7 +234,8 @@ def list_page(doc, schema, stats, *, known=None):
             try:
                 key_id = serial(row.get(schema.serial))
             except ValueError:
-                raise ValueError('EXTRA_SERIAL_INVALID') from None
+                stats['list_serial_invalid'] += 1
+                continue
             if key_id in known:
                 continue
             known.add(key_id)
@@ -324,7 +325,7 @@ class Checkpoint:
             if self.refresh['catalog_checked'] is not None:
                 canonical_day(self.refresh['catalog_checked'])
             if (type(self.pages) is not int or not 0 <= self.pages <= 5
-                    or type(self.cursor) is not int or not 1 <= self.cursor <= self.pages + 1):
+                    or type(self.cursor) is not int or self.cursor < 1):
                 raise ValueError('EXTRA_CHECKPOINT_INVALID')
             self.refresh['catalog_new_ids'] = numeric_count(self.refresh['catalog_new_ids'])
             if self.refresh['catalog_observed_total'] is not None:
@@ -482,7 +483,9 @@ class Checkpoint:
         if not self.listed or self.refresh['catalog_checked'] == today:
             return
         if self.scan_day != today:
-            self.scan_day, self.pages, self.cursor = today, 0, 1
+            if self.refresh['catalog_checked'] == self.scan_day:
+                self.cursor = 1
+            self.scan_day, self.pages = today, 0
             self.refresh['catalog_new_ids'] = 0
         schema = SCHEMAS[self.target]
         while self.pages < 5:
@@ -500,7 +503,8 @@ class Checkpoint:
             self.refresh['catalog_observed_total'] = observed
             self.refresh['catalog_new_ids'] += len(entries)
             self.cursor += 1
-            if not entries and observed <= self.total and (count or not observed or self.cursor > 2):
+            if ((self.cursor - 1) * PAGE_SIZE >= observed
+                    or (not entries and observed <= self.total and (count or self.cursor > 2))):
                 self.refresh['catalog_checked'] = today
             self.save_catalog()
             if self.refresh['catalog_checked'] == today:
