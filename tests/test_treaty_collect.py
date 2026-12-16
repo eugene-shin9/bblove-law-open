@@ -63,7 +63,8 @@ class TreatyTests(unittest.TestCase):
         client = law.Client(CREDENTIAL, daily=daily, transport=transport)
         client.interval = 0
         with patch.object(law, 'now', return_value=current), patch('bblove_treaty_collect.now', return_value=current):
-            reason = collect(client, out)
+            with patch.object(extra.Checkpoint, 'refresh_catalog', lambda *_: None):
+                reason = collect(client, out, current.date())
         return reason, transport.requests
 
     def test_title_union_language_pair_raw_shape_and_summary(self):
@@ -265,7 +266,8 @@ class TreatyTests(unittest.TestCase):
         self.assertEqual(cp.outcomes('1')['ko']['consecutive'], 3)
         self.assertTrue(cp.outcomes('1')['ko']['weekly'])
         retry = SATURDAY + timedelta(days=7)
-        self.assertEqual(next_work_day(self.out, SATURDAY.date()), retry.date())
+        self.assertEqual(cp.next_work_day(SATURDAY.date()), retry.date())
+        self.assertEqual(next_work_day(self.out, SATURDAY.date()), SATURDAY.date())
         self.assertEqual(self.run_collect([], current=retry - timedelta(days=1)), ('DETAILS_ATTEMPTED', []))
         _, requests = self.run_collect([*query_responses(['1']), treaty('1', '한글')], current=retry)
         self.assertEqual([r['chrClsCd'] for r in requests if 'chrClsCd' in r], [LANGUAGES['ko']])

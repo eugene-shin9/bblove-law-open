@@ -73,10 +73,16 @@ def write_bundle(checkpoint, path, scan_path):
     return count
 
 
+def publication_counts(rows):
+    return {target: {k: v for k, v in row.items()
+                     if k not in ('catalog_checked', 'catalog_observed_total', 'catalog_new_ids')}
+            for target, row in rows.items()}
+
+
 def package(out, dest, scan_dir):
     rows = summaries(out)
     published = out / 'published.json'
-    if published.exists() and strict_json(published.read_bytes()) == rows:
+    if published.exists() and publication_counts(strict_json(published.read_bytes())) == publication_counts(rows):
         return
     available = [target for target, row in rows.items() if row['received'] and not row['halted']]
     complete = all(row['complete'] for row in rows.values())
@@ -159,7 +165,7 @@ def next_work_day(out, day):
     due = open_checkpoint(out, 'trty').next_work_day(day)
     for target in SCHEMAS:
         checkpoint = open_checkpoint(out, target)
-        if not checkpoint.listed:
+        if not checkpoint.listed or checkpoint.refresh['catalog_checked'] != day.isoformat():
             return day
         # Invalid serials count as missing documents but cannot be requested.
         requestable = checkpoint.counts()['remaining'] - checkpoint.stats['list_serial_invalid']
@@ -168,7 +174,7 @@ def next_work_day(out, day):
             if counted_today != requestable:
                 return day
             due = min(due, day + timedelta(days=1))
-    return due
+    return min(due, day + timedelta(days=1))
 
 
 def run_collection(out, seconds, attempts):
