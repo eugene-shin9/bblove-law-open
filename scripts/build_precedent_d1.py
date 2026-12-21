@@ -254,14 +254,18 @@ def load_rows(source, scope='all', committee_source=None, tables=None):
 
 def build(source, out, loaded=None, tokenizer='trigram', daily_limit=DAILY_LIMIT,
           model=None, scope='all', max_batch_documents=None, committee_source=None, committee_model=None,
-          tables=None, day_cap=DAILY_LIMIT):
+          tables=None, day_cap=DAILY_LIMIT, *, verified=None):
     # day_cap (TASK-CC-056): the bulk-load switch passes a larger per-database day; DAILY_LIMIT stays the default.
     if not 1 <= daily_limit <= day_cap:
         raise ValueError('DAILY_LIMIT_INVALID')
     if max_batch_documents is not None and max_batch_documents < 1:
         raise ValueError('BATCH_DOCUMENT_LIMIT_INVALID')
     tables = selected_tables(tables)
-    manifest, rows, failures = load_rows(source, scope, committee_source, tables)
+    if verified is None:
+        verified = load_rows(source, scope, committee_source, tables)
+    manifest, rows, input_failures = verified
+    # Planning may add size failures. Keep the verified rows and manifest read-only.
+    failures = list(input_failures)
     loaded = {table: set(ids) for table, ids in (loaded or {}).items()}
     out.mkdir(parents=True, exist_ok=True)
     for old in out.glob('batch-*.sql'):
@@ -398,7 +402,7 @@ def remote_load(source, out, state_file, config, database, wrangler, execute=wra
         raise ValueError('LOAD_LIMIT_INVALID')
     cap = daily_limit - used_elsewhere
     # Verify all local input before any remote mutation.
-    load_rows(source, scope, committee_source, tables)
+    verified = load_rows(source, scope, committee_source, tables)
     state = strict_json(state_file.read_bytes()) if state_file.exists() else {'days': {}}
     ledger = state['days'].setdefault(day, {'reserved': 0, 'rows_written': 0})
     model = ledger.setdefault('budget_model', budget_model(state, day))
@@ -543,7 +547,7 @@ def remote_load(source, out, state_file, config, database, wrangler, execute=wra
             chunk_documents = WRITE_CHUNK_DOCUMENTS
     report = build(source, out, loaded, daily_limit=remaining, model=model, scope=scope,
                    max_batch_documents=chunk_documents, committee_source=committee_source, committee_model=committee_model,
-                   tables=tables, day_cap=daily_limit)
+                   tables=tables, day_cap=daily_limit, verified=verified)
     stopped = {}
     for batch in report['batches']:
         if batch['day'] != 1:
