@@ -24,7 +24,7 @@ from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_DIAGNOSTIC_DEFAULTS,
                                  collect, extra_daily_ceiling)
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
-from collect_extra import main, next_work_day, package, report, summaries, verify
+from collect_extra import main, next_work_day, package, report, run_collection, summaries, verify
 from extra_release_resume import DISCARD_FILE, restore
 
 
@@ -454,8 +454,8 @@ class Extra(unittest.TestCase):
         law.write_raw(catalog, bad)
         law.save(receipt, {'expc': {'sha': sha, 'count': 0}})
         with patch.dict(os.environ, {'GITHUB_SHA': sha}):
-            sources = restore(local, dest, 'fixture', verify, summaries)
-            self.assertIn('RESUME_SOURCE_INVALID', sources.values())
+            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                restore(local, dest, 'fixture', verify, summaries)
         self.assertEqual(catalog.read_bytes(), bad)
         with patch.dict(os.environ, {'GITHUB_SHA': 'b' * 40}):
             for source, check in ((None, verify), (dest, lambda _: verify(self.root / 'missing'))):
@@ -478,8 +478,8 @@ class Extra(unittest.TestCase):
             raw.mkdir()
             for index in range(3002):
                 (raw / f'{index}.json').touch()
-            sources = restore(local, dest, 'fixture', verify, summaries)
-            self.assertIn('RESUME_SOURCE_INVALID', sources.values())
+            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                restore(local, dest, 'fixture', verify, summaries)
             self.assertEqual(catalog.read_bytes(), bad)
             self.assertEqual(len(list(raw.iterdir())), 3002)
             self.assertEqual(json.loads(receipt.read_bytes()), {'expc': {'sha': sha, 'count': 0}})
@@ -520,7 +520,7 @@ class Extra(unittest.TestCase):
             ('download-timeout', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
             ('missing-manifest', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
             ('stage-io', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
-            ('valid', 'discarded-once', 0, None),
+            ('valid', 'discarded-once', 1, 'RESUME_SOURCE_INVALID'),
         ):
             with self.subTest(case=case, local=local_state):
                 local = self.root / f'{case}-{local_state}'
@@ -578,15 +578,6 @@ class Extra(unittest.TestCase):
                     self.assertEqual(main(['resume', '--out', str(local)]), outcome)
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[1][:3], ['release', 'download', tag])
-                if local_state == 'discarded-once':
-                    self.assertIn('::warning::expc RESUME_SOURCE_INVALID', log.getvalue())
-                    self.assertEqual(snapshot(local), before)
-                    release = self.root / 'partial'
-                    package(local, release, self.root / 'partial-scan')
-                    rows = verify(release)['targets']
-                    self.assertEqual(rows['expc']['resume_error'], 'RESUME_SOURCE_INVALID')
-                    self.assertEqual(rows['detc']['received'], expected_rows['detc']['received'])
-                    continue
                 if outcome == 0 and diagnostic:
                     rejected = f'EXTRA_RELEASE_REJECTED {tag} {diagnostic}'
                     self.assertEqual(log.getvalue().splitlines(), [rejected, '::warning::EXTRA_RESUME_LOCAL_ONLY'])
@@ -615,8 +606,8 @@ class Extra(unittest.TestCase):
                 catalog = local / target / 'catalog.json'
                 law.write_raw(catalog, b'[')
                 with patch.dict(os.environ, {'GITHUB_SHA': 'c' * 40}):
-                    sources = restore(local, dest, 'fixture', verify, summaries)
-                    self.assertIn('RESUME_SOURCE_INVALID', sources.values())
+                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                        restore(local, dest, 'fixture', verify, summaries)
                 self.assertEqual(catalog.read_bytes(), b'[')
                 self.assertFalse((local / DISCARD_FILE).exists())
 
@@ -853,8 +844,8 @@ class Extra(unittest.TestCase):
                     self.assertEqual(sources['detc'], '캐시')
                     self.assertEqual(Checkpoint(restored, 'expc').detail_state(), original.detail_state())
                     law.save(cp.detail_state_path, broken)
-                    sources = restore(restored, dest, 'fixture', verify, summaries)
-                    self.assertIn('RESUME_SOURCE_INVALID', sources.values())
+                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
+                        restore(restored, dest, 'fixture', verify, summaries)
                 self.assertIn('EXTRA_LOCAL_CHECKPOINT_DISCARDED expc EXTRA_CHECKPOINT_INVALID 1', log.getvalue())
                 self.assertEqual(other.read_bytes(), kept)
 
@@ -986,6 +977,49 @@ class Extra(unittest.TestCase):
         run(89, [])
         run(90, [detail('detc', '3')])
         self.assertEqual(summaries(self.out)['detc']['received'], 3)
+
+    def run_empty_rechecks(self, count, failures):
+        ids = list(map(str, range(1, count + 1)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=count, page=2, numbers={}, backfill=0))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        answers = [listing('detc', ids), *(HTML_ERRORS * failures)]
+        if failures < 10:
+            answers.append(detail('detc', '1', 전문=''))
+        summary = self.root / 'summary'
+        clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))
+        clock.start()
+        self.addCleanup(clock.stop)
+        client = ExtraClient(CREDENTIAL, transport=Transport(answers))
+        outage = self.assertRaisesRegex(ValueError, '^EXTRA_DETAIL_OUTAGE$') if failures == 10 else nullcontext()
+        with patch.dict(os.environ, LAW_OC=CREDENTIAL, GITHUB_STEP_SUMMARY=str(summary)), patch(
+                'collect_extra.collector_daily_calls', return_value=law.DailyCalls(self.out, 100)), patch(
+                'collect_extra.ExtraClient', return_value=client), patch(
+                'collect_extra.collection_day', return_value=TODAY), patch(
+                'bblove_extra_collect.TARGETS', ('detc',)), outage:
+            run_collection(self.out, 100, {})
+        self.assertIn(f'요청 실패 {failures}', summary.read_text())
+        cp = Checkpoint(self.out, 'detc')
+        self.assertEqual(cp.errors, dict.fromkeys(ids, 'FAILED'))
+        self.assertEqual(cp.counts()['remaining'], 0)
+        self.assertEqual(cp.empty_attempts, cp.checked)
+        for sid in ids[-failures:]:
+            self.assertEqual(cp.failed_reasons[sid], RETRIES_EXHAUSTED)
+            self.assertEqual(cp.checked[sid], TODAY.isoformat())
+        return lambda days: set(cp.due(TODAY + timedelta(days=days)))
+
+    def test_recheck_transport_failure_and_empty_response(self):
+        due = self.run_empty_rechecks(2, 1)
+        self.assertEqual(due(29), set())
+        self.assertEqual(due(30), {'2'})
+        self.assertEqual(due(89), {'2'})
+        self.assertEqual(due(90), {'1', '2'})
+
+    def test_recheck_transport_outage(self):
+        due = self.run_empty_rechecks(12, 10)
+        self.assertEqual(due(29), {'1', '2'})
+        self.assertEqual(due(30), set(map(str, range(1, 13))))
 
     def test_fifty_rechecks_charge_every_transport_before_backfill(self):
         ids = list(map(str, range(1, 52)))

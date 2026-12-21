@@ -628,7 +628,9 @@ class Checkpoint:
                 if recheck:
                     run.results['empty' if code == 'EXTRA_DETAIL_FIELDS_EMPTY' else 'failed'] += 1
                 if code in RETRYABLE_DETAIL_CODES:
-                    if not recheck:
+                    if recheck:
+                        self.record(sid, 'FAILED', code)
+                    else:
                         run.failures.setdefault(self, {})[sid] = code
                     consecutive += 1
                     if consecutive == DETAIL_FAILURE_LIMIT:
@@ -690,7 +692,7 @@ def open_checkpoint(out, target):
     return Checkpoint(out, target)
 
 
-def collect(client, out, day=None, *, attempts=None, stopped=None, results=None, blocked=()):
+def collect(client, out, day=None, *, attempts=None, stopped=None, results=None):
     day = collection_day() if day is None else day
     run = DetailRun()
     if stopped is not None:
@@ -698,8 +700,7 @@ def collect(client, out, day=None, *, attempts=None, stopped=None, results=None,
     if results is not None:
         run.results = results
     reason = None
-    active = [target for target in TARGETS if target not in blocked]
-    catalogs = {t: open_checkpoint(out, t) for t in active if t in SCHEMAS}
+    catalogs = {t: open_checkpoint(out, t) for t in TARGETS if t in SCHEMAS}
     run.empty_count = sum(cp.prepare_rechecks(day) for cp in catalogs.values())
     for target in catalogs:
         before = client.metrics() if attempts is not None else None
@@ -713,7 +714,7 @@ def collect(client, out, day=None, *, attempts=None, stopped=None, results=None,
             if before is not None:
                 attempts[target] = {'list': client.metrics().get('catalog_request_attempts', 0)
                                     - before.get('catalog_request_attempts', 0), 'detail': 0}
-    for target in active:
+    for target in TARGETS:
         checkpoint = catalogs.get(target) or open_checkpoint(out, target)
         before = client.metrics() if attempts is not None else None
         if target == 'trty':
