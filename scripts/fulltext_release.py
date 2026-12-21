@@ -211,7 +211,8 @@ def recover(cache, execute=gh):
                     manifest['documents'][sid] = dict(status='EXCLUDED', reason=item['reason'], checked_date=delta['date'])
                 manifest.update(sequence=delta['sequence'], previous_tag=tag, date=delta['date'])
             repair = delta_manifest(manifest, sorted(changed), list(removed.values()),
-                                    len(changed) + len(removed), len(removed))
+                                    sum(d['total'] for _, _, d in replay),
+                                    sum(d['excluded'] for _, _, d in replay))
             save(stage / 'fulltext-delta-manifest.json', repair)
             verify_delta(stage)
             stage.rename(cache.parent / 'replay')

@@ -169,14 +169,20 @@ class Repair(unittest.TestCase):
         self.assertEqual(ledger.read_bytes(), b'ledger')
         self.assertEqual(ft.recover_summary(self.summary, self.execute), 'CACHE')
 
-    def fixtures(self):
+    def fixtures(self, withdrawals=False):
         prec.collect(FakeClient(), self.summary, DATE)
         manifest = new_manifest(DATE)
         for i in (1, 2):
             stage = self.root / str(i) / 'fulltext-delta'
             doc = value('합성 전문 ' * 60 + str(i))
-            prec.store_fulltext(stage, doc, manifest)
-            delta = delta_manifest(manifest, [doc['id']], [], 1, 0)
+            if withdrawals and i == 2:
+                items = [dict(id=str(n), reason='PII') for n in range(1, 5)]
+                for item in items:
+                    manifest['documents'][item['id']] = dict(status='EXCLUDED', reason='PII', checked_date=DATE)
+                delta = delta_manifest(manifest, [], items, 100, 4)
+            else:
+                prec.store_fulltext(stage, doc, manifest)
+                delta = delta_manifest(manifest, [doc['id']], [], 1, 0)
             tag = release_tag(KIND, DATE, run_id=str(i), run_attempt='1')
             manifest = committed_snapshot(manifest, delta, tag)
             law.save(stage / 'fulltext-delta-manifest.json', delta)
@@ -186,6 +192,20 @@ class Repair(unittest.TestCase):
         law.save(self.cache, {})
         self.corrupt = tag, self.cache.name
         return tag
+
+    def test_withdrawals_retain_verified_denominator(self):
+        self.fixtures(withdrawals=True)
+        original = ft.unpack
+        def halted(*args):
+            stage = original(*args)
+            path = stage / 'fulltext-delta-manifest.json'
+            law.save(path, dict(json.loads(path.read_bytes()), status='HALTED'))
+            return stage
+        with patch.object(ft, 'unpack', halted), self.assertRaisesRegex(ValueError, 'FULLTEXT_DELTA_INVALID'):
+            ft.recover(self.cache, self.execute)
+        self.assertEqual(ft.recover(self.cache, self.execute), 'RELEASE')
+        delta = verify_delta(self.cache.parent / 'replay')
+        self.assertEqual((delta['total'], delta['excluded'], len(delta['withdrawn'])), (100, 4, 4))
 
     def test_replay(self):
         tag = self.fixtures()

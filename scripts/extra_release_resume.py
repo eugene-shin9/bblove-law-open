@@ -370,6 +370,9 @@ def restore(out, source, tag, verify, summaries, *, classify_release=False):
                     if target in SCHEMAS:
                         for key, default in EXTRA_DIAGNOSTIC_DEFAULTS.items():
                             expected.setdefault(key, default)
+                        if 'unreceived' not in expected:
+                            for key in ('unreceived', 'unreceived_blank'):
+                                expected[key] = staged[target][key]
                         expected.setdefault('catalog_checked', None)
                         expected.setdefault('catalog_observed_total', None)
                         expected.setdefault('catalog_new_ids', 0)

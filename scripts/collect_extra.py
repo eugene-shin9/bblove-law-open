@@ -6,6 +6,7 @@ from json import dumps
 from datetime import datetime, timedelta
 import hashlib
 import os
+import re
 from pathlib import Path
 from shutil import copyfileobj
 from subprocess import SubprocessError
@@ -17,7 +18,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
 from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
                                  ExtraClient, collect, collection_day, extra_daily_ceiling,
-                                 open_checkpoint)
+                                 open_checkpoint, safe_number)
 from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
@@ -110,6 +111,32 @@ def package(out, dest, scan_dir):
     return manifest
 
 
+def verify_unreceived(target, row):
+    if not {'unreceived', 'unreceived_blank'} & row.keys():
+        return
+    entries = row.get('unreceived')
+    blank = row.get('unreceived_blank')
+    invalid = 'EXTRA_RELEASE_UNRECEIVED_INVALID'
+    if (target not in SCHEMAS or not isinstance(entries, list) or type(blank) is not int
+            or len(entries) != row['failed'] + row['excluded']):
+        raise ValueError(invalid)
+    seen, previous = set(), -1
+    for item in entries:
+        if (not isinstance(item, dict) or item.keys() != {'id', 'case_no', 'reason', 'status'}
+                or not all(isinstance(v, str) for v in item.values())
+                or not re.fullmatch(r'[0-9]{1,12}', item['id'])
+                or item['id'] in seen or int(item['id']) < previous
+                or item['status'] not in ('FAILED', 'EXCLUDED')
+                or not re.fullmatch(r'[A-Z0-9_]{0,80}', item['reason'])
+                or safe_number(item['case_no']) != item['case_no']):
+            raise ValueError(invalid)
+        seen.add(item['id'])
+        previous = int(item['id'])
+    if (sum(e['status'] == 'FAILED' for e in entries) != row['failed']
+            or sum(not e['case_no'] for e in entries) != blank):
+        raise ValueError(invalid)
+
+
 def verify(dest):
     manifest = strict_json((dest / 'manifest.json').read_bytes())
     if (manifest['kind'] != 'extra-raw' or manifest['format_version'] != 1
@@ -125,6 +152,7 @@ def verify(dest):
             raise ValueError('EXTRA_RELEASE_TARGET_ERROR_INVALID')
         if any(type(row[key]) is not int or row[key] < 0 for key in ('listed', 'received', 'failed', 'excluded')):
             raise ValueError('EXTRA_RELEASE_COUNTS_INVALID')
+        verify_unreceived(target, row)
         received, failed, excluded = (row[key] for key in ('received', 'failed', 'excluded'))
         total, remaining = row['total'], row['remaining']
         halted = 100 * excluded > EXCLUSION_HALT_PERCENT * (received + excluded)
@@ -163,8 +191,12 @@ def verify(dest):
 
 def next_work_day(out, day):
     due = open_checkpoint(out, 'trty').next_work_day(day)
-    for target in SCHEMAS:
-        checkpoint = open_checkpoint(out, target)
+    checkpoints = [open_checkpoint(out, t) for t in SCHEMAS]
+    empty_count = sum(d == day.isoformat() for cp in checkpoints for d in cp.empty_attempts.values())
+    for checkpoint in checkpoints:
+        if checkpoint.backfill or any(empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
+                                      for sid in checkpoint.due(day)):
+            return day
         if not checkpoint.listed or checkpoint.refresh['catalog_checked'] != day.isoformat():
             return day
         # Invalid serials count as missing documents but cannot be requested.
@@ -183,13 +215,19 @@ def run_collection(out, seconds, attempts):
         raise ValueError('LAW_OC_NOT_AVAILABLE')
     daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
     stopped = set()
+    results = Counter()
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     try:
         try:
             client = ExtraClient(credential, seconds=seconds, daily=daily)
-            reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped)
+            reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped,
+                             results=results)
         finally:
-            if summary and stopped:
+            if summary:
+                with open(summary, 'a', encoding='utf-8') as stream:
+                    stream.write(f"\n다시 확인 {sum(results.values())}건 → 받음 {results['received']} / "
+                                 f"또 비어 있음 {results['empty']} / 요청 실패 {results['failed']} / "
+                                 f"개인정보 제외 {results['excluded']}\n")
                 with open(summary, 'a', encoding='utf-8') as stream:
                     for target in SCHEMAS:
                         if target in stopped:

@@ -114,6 +114,19 @@ class ExtraRules(unittest.TestCase):
         self.assertTrue(pending[A.NOT_YET_EFFECTIVE])
         self.assertEqual(editions, {A.edition_key(r) for r in (current, pending)})
 
+    def test_missing_previous_title_is_reported(self):
+        item = extra_row()
+        first = ExtraFake({TITLE: [item]}, details={item['행정규칙일련번호']: extra_detail(item, CODE)})
+        with patch.object(A, 'load_extra_titles', return_value=(TITLE,)):
+            self.assertTrue(A.collect(first, self.out, DATE))
+            with patch('builtins.print') as warning:
+                self.assertTrue(A.collect(ExtraFake({TITLE: []}), self.out, '20261017'))
+                warning.assert_any_call(f'::warning::ADMRUL_EXTRA_MISSING {TITLE}')
+        manifest = json.loads((self.out / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['extra_not_found'], [TITLE])
+        self.assertEqual(manifest['extra_ambiguous'], [])
+        self.assertEqual(manifest['extra_row_invalid'], [])
+
     def test_extra_kind_mapping_is_exact(self):
         # One prefix at most: none, the current ministry name or its closed former name; then KINDS or 세칙.
         for org, kind, expected in (

@@ -24,7 +24,7 @@ from bblove_extra_collect import (COLLECTION_SECONDS, EXTRA_DIAGNOSTIC_DEFAULTS,
                                  collect, extra_daily_ceiling)
 from bblove_precedent_collect import precedent_daily_ceiling
 from bblove_tax_p2_collect import PilotBlocked
-from collect_extra import main, next_work_day, package, report, summaries, verify
+from collect_extra import main, next_work_day, package, report, run_collection, summaries, verify
 from extra_release_resume import DISCARD_FILE, restore
 
 
@@ -621,7 +621,7 @@ class Extra(unittest.TestCase):
         law.save(failed.errors_path, {'02': 'FAILED'})
 
         def old_summaries(out):
-            omitted = {*EXTRA_DIAGNOSTIC_DEFAULTS, 'catalog_checked', 'catalog_new_ids', 'catalog_observed_total', 'retry_pending', 'failed_reasons'}
+            omitted = {'unreceived', 'unreceived_blank', *EXTRA_DIAGNOSTIC_DEFAULTS, 'catalog_checked', 'catalog_new_ids', 'catalog_observed_total', 'retry_pending', 'failed_reasons'}
             return {target: {key: value for key, value in row.items() if key not in omitted}
                     for target, row in summaries(out).items()}
 
@@ -902,6 +902,155 @@ class Extra(unittest.TestCase):
         self.assertTrue(released['detc']['halted'])
         self.assertFalse((dest / 'detc.zip').exists())
         self.assertEqual(summaries(self.out)['detc']['remaining'], 0)
+
+    def test_unreceived_numbers_privacy_order_and_legacy_publication(self):
+        ids = ['10', '2', '3']
+        page = listing('detc', ids)
+        rows = page['DetcSearch']['Detc']
+        rows[0]['사건번호'] = 'user@example.invalid'
+        rows[1]['사건번호'] = CREDENTIAL
+        del rows[2]['사건번호']
+        with patch.dict(os.environ, LAW_OC=CREDENTIAL):
+            self.run_collect([listing('expc', []), page, detail('detc', '10', 전문=''),
+                              detail('detc', '3', 전문='user@example.invalid'), detail('detc', '2', 전문='')])
+        cp = Checkpoint(self.out, 'detc')
+        self.assertEqual(cp.numbers, dict.fromkeys(ids, ''))
+        old = summaries(self.out)
+        for t in SCHEMAS:
+            del old[t]['unreceived'], old[t]['unreceived_blank']
+        law.save(self.out / 'published.json', old)
+        dest = self.root / 'release'
+        manifest = package(self.out, dest, self.root / 'scan')
+        self.assertNotIn('unreceived', manifest['targets']['trty'])
+        row = manifest['targets']['detc']
+        self.assertEqual(row['unreceived_blank'], 3)
+        self.assertEqual([(e['id'], e['status']) for e in row['unreceived']],
+                         [('2', 'FAILED'), ('3', 'EXCLUDED'), ('10', 'FAILED')])
+        row['unreceived'].pop()
+        law.save(dest / 'manifest.json', manifest)
+        with self.assertRaisesRegex(ValueError, 'UNRECEIVED'):
+            verify(dest)
+
+    def test_legacy_backfill_resumes_after_daily_cap(self):
+        ids = list(map(str, range(1, 102)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=101, page=3))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        self.assertEqual(summaries(self.out)['detc']['unreceived_blank'], 101)
+        page = listing('detc', ids[:100], 101)
+        with patch('bblove_extra_collect.TARGETS', ('detc',)), patch.object(
+                law.time, 'monotonic', side_effect=iter(range(100, 5000, 2))):
+            def run(answers, day, limit):
+                transport = Transport(answers)
+                client = ExtraClient(CREDENTIAL, transport=transport, daily=law.DailyCalls(self.out, limit))
+                with patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST)):
+                    collect(client, self.out, day)
+                return transport.list_pages
+            self.assertEqual(run([page, page], TODAY, 2), [1, 1])
+            self.assertEqual(summaries(self.out)['detc']['unreceived_blank'], 1)
+            self.assertEqual(run([page, listing('detc', ['101'], 101)], TOMORROW, 3), [1, 2])
+            self.assertEqual(run([page], TOMORROW + timedelta(days=1), 3), [1])
+        row = package(self.out, self.root / 'release', self.root / 'scan')['targets']['detc']
+        self.assertEqual(row['unreceived_blank'], 0)
+        self.assertEqual(row['unreceived'][-1]['case_no'], '가-101')
+        self.assertEqual(row['unreceived'][0]['reason'], '')
+
+    def test_recheck_preserves_remaining_and_observes_30_and_90_days(self):
+        cp = Checkpoint(self.out, 'detc')
+        ids = ['1', '2', '3']
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=3, page=2, numbers={}, backfill=0))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons={
+            '1': MISSING_ROOT, '2': RETRIES_EXHAUSTED, '3': 'EXTRA_DETAIL_FIELDS_EMPTY'}))
+        page = listing('detc', ids)
+        def run(n, answers):
+            def check(transport, request, timeout):
+                self.assertEqual(Checkpoint(self.out, 'detc').counts()['remaining'], 0)
+                return original(transport, request, timeout)
+            original = Transport.__call__
+            with patch.object(Transport, '__call__', check):
+                return self.run_collect([page, listing('expc', []), *answers] if n == 0 else
+                                        [listing('expc', []), page, *answers], day=TODAY + timedelta(days=n))
+        run(0, [detail('detc', '3', 전문='')])
+        run(29, [])
+        run(30, [detail('detc', '2'), detail('detc', '1')])
+        run(89, [])
+        run(90, [detail('detc', '3')])
+        self.assertEqual(summaries(self.out)['detc']['received'], 3)
+
+    def run_empty_rechecks(self, count, failures):
+        ids = list(map(str, range(1, count + 1)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=count, page=2, numbers={}, backfill=0))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        answers = [listing('detc', ids), *(HTML_ERRORS * failures)]
+        if failures < 10:
+            answers.append(detail('detc', '1', 전문=''))
+        summary = self.root / 'summary'
+        clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))
+        clock.start()
+        self.addCleanup(clock.stop)
+        client = ExtraClient(CREDENTIAL, transport=Transport(answers))
+        outage = self.assertRaisesRegex(ValueError, '^EXTRA_DETAIL_OUTAGE$') if failures == 10 else nullcontext()
+        with patch.dict(os.environ, LAW_OC=CREDENTIAL, GITHUB_STEP_SUMMARY=str(summary)), patch(
+                'collect_extra.collector_daily_calls', return_value=law.DailyCalls(self.out, 100)), patch(
+                'collect_extra.ExtraClient', return_value=client), patch(
+                'collect_extra.collection_day', return_value=TODAY), patch(
+                'bblove_extra_collect.TARGETS', ('detc',)), outage:
+            run_collection(self.out, 100, {})
+        self.assertIn(f'요청 실패 {failures}', summary.read_text())
+        cp = Checkpoint(self.out, 'detc')
+        self.assertEqual(cp.errors, dict.fromkeys(ids, 'FAILED'))
+        self.assertEqual(cp.counts()['remaining'], 0)
+        self.assertEqual(cp.empty_attempts, cp.checked)
+        for sid in ids[-failures:]:
+            self.assertEqual(cp.failed_reasons[sid], RETRIES_EXHAUSTED)
+            self.assertEqual(cp.checked[sid], TODAY.isoformat())
+        return lambda days: set(cp.due(TODAY + timedelta(days=days)))
+
+    def test_recheck_transport_failure_and_empty_response(self):
+        due = self.run_empty_rechecks(2, 1)
+        self.assertEqual(due(29), set())
+        self.assertEqual(due(30), {'2'})
+        self.assertEqual(due(89), {'2'})
+        self.assertEqual(due(90), {'1', '2'})
+
+    def test_recheck_transport_outage(self):
+        due = self.run_empty_rechecks(12, 10)
+        self.assertEqual(due(29), {'1', '2'})
+        self.assertEqual(due(30), set(map(str, range(1, 13))))
+
+    def test_fifty_rechecks_charge_every_transport_before_backfill(self):
+        ids = list(map(str, range(1, 52)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=51, page=2))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        page = listing('detc', ids)
+        day = TODAY
+        limit = extra_daily_ceiling(day)
+        daily = law.DailyCalls(self.out, limit, ceiling=extra_daily_ceiling)
+        answers = [page]
+        for sid in reversed(ids[1:]):
+            answers.extend([*HTML_ERRORS[:3], detail('detc', sid, 전문='')])
+        answers.append(page)
+        transport = Transport(answers)
+        clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))
+        clock.start()
+        self.addCleanup(clock.stop)
+        client = ExtraClient(CREDENTIAL, transport=transport, daily=daily)
+        attempts = {}
+        with patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST)), patch(
+                'bblove_extra_collect.TARGETS', ('detc',)):
+            law.save(daily.path, dict(date=day.isoformat(), calls=limit - 202))
+            collect(client, self.out, day, attempts=attempts)
+            self.assertEqual(attempts['detc'], {'list': 2, 'detail': 200})
+            self.assertEqual(len(transport.calls), 202)
+            self.assertEqual(transport.calls[-1][0], 'lawSearch.do')
+            with self.assertRaisesRegex(PilotBlocked, law.DAILY_CALL_CAP):
+                daily.reserve()
+            self.assertEqual(Checkpoint(self.out, 'detc').prepare_rechecks(day), 50)
 
     def test_downward_override_and_scheduled_budget(self):
         monday = date(2026, 11, 30)

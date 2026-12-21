@@ -83,10 +83,14 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(schedule.skip_reason('prec', MONDAY, receipt={'complete_on': MONDAY.isoformat()},
                                              ledger=ledger), '오늘 요지·위원회·전문 수집 완료')
         tomorrow = MONDAY + timedelta(days=1)
-        state = {'next_work_day': tomorrow.isoformat()}
+        state = {'next_work_day': tomorrow.isoformat(), 'sha': 'a' * 40}
+        env = patch.dict(os.environ, GITHUB_SHA=state['sha'])
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertIsNone(schedule.skip_reason('extra', MONDAY, receipt=dict(state, sha='b' * 40), ledger=ledger))
         self.assertIn('오늘 요청할 문서 0', schedule.skip_reason('extra', MONDAY, receipt=state, ledger=ledger))
         self.assertIsNone(schedule.skip_reason('extra', tomorrow, receipt=state, ledger=ledger))
-        self.assertEqual(ledger.call_count, 2)
+        self.assertEqual(ledger.call_count, 3)
 
     def test_bad_receipts_have_the_same_decision_as_absent_receipts(self):
         cases = {'extra': [b'{"next_work_day":', b'{"next_work_day":null}', b'{"next_work_day":20261201}'],
