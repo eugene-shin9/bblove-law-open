@@ -153,6 +153,7 @@ class Review(unittest.TestCase):
         summary = self.root / 'summary'
         stream = io.StringIO()
         with patch.dict(os.environ, LAW_OC=CREDENTIAL, GITHUB_STEP_SUMMARY=str(summary)), patch(
+                'collect_extra.collector_daily_calls', return_value=law.DailyCalls(self.out, 100)), patch(
                 'collect_extra.ExtraClient', return_value=client), patch(
                 'collect_extra.collect', collect), redirect_stdout(stream), self.assertRaises(RuntimeError):
             run_collection(self.out, 10, {})
