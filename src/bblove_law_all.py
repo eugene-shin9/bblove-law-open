@@ -1329,6 +1329,7 @@ def collect(client, out, date, *, outcome=None):
             daily.reserve(pages)
         progress = {}
         rows, total = catalog(client, date, progress)
+        manifest['law_kinds_rejected'] = progress.get('law_kinds_rejected', {})
         report_progress(progress)
         groups = grouping(rows)
         manifest['list_count'] = total

@@ -127,6 +127,11 @@ class FullLawTests(unittest.TestCase):
         self.assertEqual(progress['law_kinds_added'], dict.fromkeys(kinds, 1))
         self.assertEqual(progress['law_kinds_rejected'],
                          {'CATALOG_DATE_INVALID': 1, 'CATALOG_NOT_CURRENT': 1, 'CATALOG_TITLE_MISSING': 1})
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            self.assertTrue(collect(FakeClient([ROW, *rejected]), path, DATE))
+            manifest = json.loads((path / 'manifest.json').read_bytes())
+            self.assertEqual(manifest['law_kinds_rejected'], progress['law_kinds_rejected'])
         self.assertEqual(progress['law_kinds_observed']['국회규칙'], 1)
         self.assertEqual(progress['law_kinds_observed']['중앙선거관리위원회규칙'], 1)
         without_collision = grouping(extra)
