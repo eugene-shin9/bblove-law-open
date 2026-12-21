@@ -194,8 +194,9 @@ def next_work_day(out, day):
     checkpoints = [open_checkpoint(out, t) for t in SCHEMAS]
     empty_count = sum(d == day.isoformat() for cp in checkpoints for d in cp.empty_attempts.values())
     for checkpoint in checkpoints:
-        if checkpoint.pending_review or checkpoint.backfill or any(empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
-                                      for sid in checkpoint.due(day)):
+        if checkpoint.pending_review or checkpoint.backfill or any(
+                empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
+                for sid in checkpoint.due(day)):
             return day
         if not checkpoint.listed or checkpoint.refresh['catalog_checked'] != day.isoformat():
             return day
@@ -210,15 +211,16 @@ def next_work_day(out, day):
 
 
 def run_collection(out, seconds, attempts):
-    credential = os.environ.get('LAW_OC', '')
-    if not credential:
-        raise ValueError('LAW_OC_NOT_AVAILABLE')
-    daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
+    daily = None
     stopped = set()
     results = Counter()
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
     try:
         try:
+            credential = os.environ.get('LAW_OC', '')
+            if not credential:
+                raise ValueError('LAW_OC_NOT_AVAILABLE')
+            daily = collector_daily_calls(out, 'extra', extra_daily_ceiling, 'EXTRA_DAILY_CALLS')
             client = ExtraClient(credential, seconds=seconds, daily=daily)
             reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped,
                              results=results)
@@ -250,7 +252,8 @@ def run_collection(out, seconds, attempts):
                 for target, counts in attempts.items():
                     stream.write(f"- {target} · 목록 호출 {counts['list']}회 · 상세 호출 {counts['detail']}회\n")
     finally:
-        finish_daily_calls(daily)
+        if daily is not None:
+            finish_daily_calls(daily)
 
 
 def report(out):
