@@ -10,6 +10,7 @@ from test_extra_collect import (TODAY, RETRIES_EXHAUSTED, CREDENTIAL, Checkpoint
                                 DetailRun, PilotBlocked, SCHEMAS, detail, raw_bytes, law,
                                 next_work_day, package, verify, restore, summaries, report,
                                 run_collection)
+import test_extra_collect
 import bblove_extra_collect as extra
 
 EMPTY = 'EXTRA_DETAIL_FIELDS_EMPTY'
@@ -31,7 +32,6 @@ class Client:
 
 
 class Review(unittest.TestCase):
-    import test_extra_collect
     setUp = test_extra_collect.Extra.setUp
 
     def legacy(self, n):
@@ -81,12 +81,28 @@ class Review(unittest.TestCase):
             if sid == '33':
                 raise PilotBlocked(law.DAILY_CALL_CAP)
             return detail('detc', sid, **BLANK)
+        for target in SCHEMAS:
+            cp = Checkpoint(self.out, target)
+            if target == 'expc':
+                cp.total = 0
+            cp.scan_day = cp.refresh['catalog_checked'] = TODAY.isoformat()
+            cp.save_catalog()
         first = self.fetch(limited)
         with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=TODAY + timedelta(days=2)):
             self.assertEqual(next_work_day(self.out, TODAY), TODAY)
         second = self.fetch(lambda sid: detail('detc', sid))
         self.assertEqual(second[0], '33')
         self.assertCountEqual(first + second, ids)
+        with patch('bblove_treaty_collect.TreatyCheckpoint.next_work_day', return_value=TODAY + timedelta(days=2)):
+            self.assertGreater(next_work_day(self.out, TODAY), TODAY)
+
+    def test_invalid_review_state(self):
+        self.legacy(2)
+        cp = Checkpoint(self.out, 'detc')
+        for bad in ({'1': 1}, {'3': True}, []):
+            law.save(cp.detail_state_path, dict(cp.detail_state(), pending_review=bad))
+            with self.assertRaisesRegex(ValueError, 'EXTRA_CHECKPOINT_INVALID'):
+                Checkpoint(self.out, 'detc')
 
     def test_outage_then_partial(self):
         ids = self.legacy(13)
