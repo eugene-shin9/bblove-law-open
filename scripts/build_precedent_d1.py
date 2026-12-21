@@ -23,6 +23,7 @@ from bblove_storage import digest, strict_json
 
 DATABASE_NAME = 'bblove-precedents'
 DAILY_LIMIT = 85_000
+REMOTE_ID_PAGE_SIZE = 5_000
 CALIBRATION_DOCUMENTS = 2_000
 SCHEMA_RESERVE = 512
 WRITE_CHUNK_DOCUMENTS = 250
@@ -471,16 +472,22 @@ def remote_load(source, out, state_file, config, database, wrangler, execute=wra
         save(state_file, state)
     loaded = {}
     for table in (tables or COLUMNS):
+        def read_page(after, limit):
+            query = f'SELECT id FROM {table} WHERE id > {literal(after)} ORDER BY id LIMIT {limit};'
+            return execute(base + ['--command', query])
+
         ids, cursor = [], ''
         while True:
-            query = f'SELECT id FROM {table} WHERE id > {literal(cursor)} ORDER BY id LIMIT 1000;'
-            results = execute(base + ['--command', query])
+            results = read_page(cursor, REMOTE_ID_PAGE_SIZE)
             page = [str(r['id']) for block in results for r in block['results']]
             # DRF ids are numeric; the 재정경제부 loader (scripts/mofe_interpretations.py) shares `interpretations` under mofe-<nttId>.
             if any(not re.fullmatch(r'[0-9]+|mofe-[0-9]{1,12}', i) for i in page) or (page and page[-1] <= cursor):
                 raise ValueError('REMOTE_ID_PAGE_INVALID')
             ids.extend(page)
-            if len(page) < 1000:
+            if len(page) < REMOTE_ID_PAGE_SIZE:
+                # A short response must really end the table before we price its index.
+                if page and any(block['results'] for block in read_page(page[-1], 1)):
+                    raise ValueError('REMOTE_ID_PAGE_TRUNCATED')
                 break
             cursor = page[-1]
         loaded[table] = ids
