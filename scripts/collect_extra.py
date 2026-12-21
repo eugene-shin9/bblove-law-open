@@ -23,20 +23,13 @@ from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
 from bblove_treaty_collect import DETAIL_REASONS, RUN_ERRORS
-from extra_release_resume import (NoValidRelease, blocked_targets, collect_failure_reason, download_and_restore,
+from extra_release_resume import (NoValidRelease, collect_failure_reason, download_and_restore,
                                   write_resume_bundle)
 
 
 def summaries(out):
     rows = {}
-    blocked = blocked_targets(out)
     for target in TARGETS:
-        if target in blocked:
-            rows[target] = dict(total=None, listed=0, received=0, failed=0, excluded=0,
-                                remaining=None, halted=False, complete=False, resume_error='RESUME_SOURCE_INVALID')
-            if target in SCHEMAS:
-                rows[target].update(unreceived=[], unreceived_blank=0, list_date_shapes={})
-            continue
         row = open_checkpoint(out, target).counts()
         usable = row['received'] + row['excluded']
         halted = 100 * row['excluded'] > EXCLUSION_HALT_PERCENT * usable
@@ -94,9 +87,9 @@ def package(out, dest, scan_dir):
         return
     available = [target for target, row in rows.items() if row['received'] and not row['halted']]
     complete = all(row['complete'] for row in rows.values())
-    checkpoints = {target: open_checkpoint(out, target) for target, row in rows.items() if not row['halted'] and not row.get('resume_error')}
+    checkpoints = {target: open_checkpoint(out, target) for target, row in rows.items() if not row['halted']}
     if (not any(cp.catalog_path.exists() or (cp.out / 'raw').is_dir() for cp in checkpoints.values())
-            and not any(row['halted'] or row.get('error') or row.get('resume_error') for row in rows.values())):
+            and not any(row['halted'] or row.get('error') for row in rows.values())):
         return
     scan_dir.mkdir(parents=True, exist_ok=False)
     dest.mkdir(parents=True, exist_ok=False)
@@ -184,7 +177,7 @@ def verify(dest):
         path = dest / name
         targets = resume['targets']
         if (resume['file'] != name or not isinstance(targets, list) or len(set(targets)) != len(targets)
-                or not set(targets) <= {t for t, row in manifest['targets'].items() if not row['halted'] and not row.get('resume_error')}
+                or not set(targets) <= {t for t, row in manifest['targets'].items() if not row['halted']}
                 or any(t not in targets and not row['halted'] and
                        (row['total'] is not None or row.get('search_progress') or row.get('error'))
                        for t, row in manifest['targets'].items())
@@ -197,9 +190,8 @@ def verify(dest):
 
 
 def next_work_day(out, day):
-    blocked = blocked_targets(out)
-    due = day if 'trty' in blocked else open_checkpoint(out, 'trty').next_work_day(day)
-    checkpoints = [open_checkpoint(out, t) for t in SCHEMAS if t not in blocked]
+    due = open_checkpoint(out, 'trty').next_work_day(day)
+    checkpoints = [open_checkpoint(out, t) for t in SCHEMAS]
     empty_count = sum(d == day.isoformat() for cp in checkpoints for d in cp.empty_attempts.values())
     for checkpoint in checkpoints:
         if checkpoint.backfill or any(empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
@@ -229,7 +221,7 @@ def run_collection(out, seconds, attempts):
         try:
             client = ExtraClient(credential, seconds=seconds, daily=daily)
             reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped,
-                             results=results, blocked=blocked_targets(out))
+                             results=results)
         finally:
             if summary:
                 with open(summary, 'a', encoding='utf-8') as stream:
@@ -258,9 +250,6 @@ def report(out):
     print('EXTRA_LIST_DATE_SHAPES ' + dumps(shapes, ensure_ascii=False, sort_keys=True))
     with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
         for target, row in rows.items():
-            if row.get('resume_error'):
-                stream.write(f'\n- {target} · RESUME_SOURCE_INVALID\n')
-                continue
             if error := row.get('error'):
                 stream.write(f'\n- trty 실패 · {error}\n')
             total = '확인 전' if row['total'] is None else row['total']
