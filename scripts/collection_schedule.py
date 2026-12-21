@@ -68,7 +68,8 @@ def skip_reason(collector, day, *, receipt=None, force=False,
     if not force:
         if collector == 'prec' and receipt.get('complete_on') == day.isoformat():
             return '오늘 요지·위원회·전문 수집 완료'
-        if collector == 'extra' and day < date.fromisoformat(receipt.get('next_work_day', day.isoformat())):
+        if (collector == 'extra' and receipt.get('sha') and receipt['sha'] == os.environ.get('GITHUB_SHA')
+                and day < date.fromisoformat(receipt.get('next_work_day', day.isoformat()))):
             return '오늘 요청할 문서 0 · 오늘 예정된 목록 갱신·재시도 없음'
         if collector in WEEKLY and released(collector, day):
             return '이번 KST 주에 게시된 수집본 있음'
@@ -177,7 +178,7 @@ def write_receipt(collector, day):
         next_day = next_work_day(Path('auto/extra-collection'), day)
         if next_day <= day:
             return
-        value = {'next_work_day': next_day.isoformat()}
+        value = {'next_work_day': next_day.isoformat(), 'sha': os.environ.get('GITHUB_SHA')}
     save(RECEIPT, value)
     write_outputs(saved='true')
 

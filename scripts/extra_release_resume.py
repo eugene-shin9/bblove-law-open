@@ -334,7 +334,18 @@ def release_validation(source, classify):
         raise RejectedRelease(reason if reason in COLLECT_ERROR_CODES else 'RELEASE_VERIFY_FAILED') from None
 
 
+def blocked_path(out):
+    # Run-local state outside the cached directory and Release.
+    return out.with_name(out.name + '-blocked.json')
+
+
+def blocked_targets(out):
+    path = blocked_path(out)
+    return strict_json(path.read_bytes()) if path.exists() else []
+
+
 def restore(out, source, tag, verify, summaries, *, classify_release=False):
+    blocked_path(out).unlink(missing_ok=True)
     local_scores, sources, broken = local_progress(out)
     if source is None:
         if broken:
@@ -370,6 +381,9 @@ def restore(out, source, tag, verify, summaries, *, classify_release=False):
                     if target in SCHEMAS:
                         for key, default in EXTRA_DIAGNOSTIC_DEFAULTS.items():
                             expected.setdefault(key, default)
+                        if 'unreceived' not in expected:
+                            for key in ('unreceived', 'unreceived_blank'):
+                                expected[key] = staged[target][key]
                         expected.setdefault('catalog_checked', None)
                         expected.setdefault('catalog_observed_total', None)
                         expected.setdefault('catalog_new_ids', 0)
@@ -379,14 +393,29 @@ def restore(out, source, tag, verify, summaries, *, classify_release=False):
                     if staged[target] != expected:
                         raise ValueError('EXTRA_RESUME_STATE_INVALID')
 
-        records = plan_discards(out, manifest, targets, broken) if broken else {}
+        records, blocked = {}, []
+        for target in broken:
+            try:
+                planned = plan_discards(out, manifest, targets, [target])
+                if not records:
+                    records = planned
+                records[target] = planned[target]
+            except ValueError as exc:
+                if str(exc) != 'RESUME_SOURCE_INVALID':
+                    raise
+                blocked.append(target)
+        if blocked:
+            save(blocked_path(out), blocked)
+            for target in blocked:
+                sources[target] = 'RESUME_SOURCE_INVALID'
+                print(f'::warning::{target} RESUME_SOURCE_INVALID')
         if broken:
-            replacements = list(broken)
+            replacements = [t for t in broken if t not in blocked]
         else:
             replacements = [target for target in targets
                             if score(open_checkpoint(stage, target), target) > local_scores[target]]
         install_checkpoints(out, stage, replacements, records)
-        report_discards(broken, records)
+        report_discards({t: broken[t] for t in replacements if t in broken}, records)
         for target in replacements:
             sources[target] = f'Release {tag}'
 

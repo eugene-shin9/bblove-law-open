@@ -454,8 +454,8 @@ class Extra(unittest.TestCase):
         law.write_raw(catalog, bad)
         law.save(receipt, {'expc': {'sha': sha, 'count': 0}})
         with patch.dict(os.environ, {'GITHUB_SHA': sha}):
-            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
-                restore(local, dest, 'fixture', verify, summaries)
+            sources = restore(local, dest, 'fixture', verify, summaries)
+            self.assertIn('RESUME_SOURCE_INVALID', sources.values())
         self.assertEqual(catalog.read_bytes(), bad)
         with patch.dict(os.environ, {'GITHUB_SHA': 'b' * 40}):
             for source, check in ((None, verify), (dest, lambda _: verify(self.root / 'missing'))):
@@ -478,8 +478,8 @@ class Extra(unittest.TestCase):
             raw.mkdir()
             for index in range(3002):
                 (raw / f'{index}.json').touch()
-            with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
-                restore(local, dest, 'fixture', verify, summaries)
+            sources = restore(local, dest, 'fixture', verify, summaries)
+            self.assertIn('RESUME_SOURCE_INVALID', sources.values())
             self.assertEqual(catalog.read_bytes(), bad)
             self.assertEqual(len(list(raw.iterdir())), 3002)
             self.assertEqual(json.loads(receipt.read_bytes()), {'expc': {'sha': sha, 'count': 0}})
@@ -520,7 +520,7 @@ class Extra(unittest.TestCase):
             ('download-timeout', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
             ('missing-manifest', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
             ('stage-io', 'healthy', 1, 'RESUME_SOURCE_INVALID'),
-            ('valid', 'discarded-once', 1, 'RESUME_SOURCE_INVALID'),
+            ('valid', 'discarded-once', 0, None),
         ):
             with self.subTest(case=case, local=local_state):
                 local = self.root / f'{case}-{local_state}'
@@ -578,6 +578,15 @@ class Extra(unittest.TestCase):
                     self.assertEqual(main(['resume', '--out', str(local)]), outcome)
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(calls[1][:3], ['release', 'download', tag])
+                if local_state == 'discarded-once':
+                    self.assertIn('::warning::expc RESUME_SOURCE_INVALID', log.getvalue())
+                    self.assertEqual(snapshot(local), before)
+                    release = self.root / 'partial'
+                    package(local, release, self.root / 'partial-scan')
+                    rows = verify(release)['targets']
+                    self.assertEqual(rows['expc']['resume_error'], 'RESUME_SOURCE_INVALID')
+                    self.assertEqual(rows['detc']['received'], expected_rows['detc']['received'])
+                    continue
                 if outcome == 0 and diagnostic:
                     rejected = f'EXTRA_RELEASE_REJECTED {tag} {diagnostic}'
                     self.assertEqual(log.getvalue().splitlines(), [rejected, '::warning::EXTRA_RESUME_LOCAL_ONLY'])
@@ -606,8 +615,8 @@ class Extra(unittest.TestCase):
                 catalog = local / target / 'catalog.json'
                 law.write_raw(catalog, b'[')
                 with patch.dict(os.environ, {'GITHUB_SHA': 'c' * 40}):
-                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
-                        restore(local, dest, 'fixture', verify, summaries)
+                    sources = restore(local, dest, 'fixture', verify, summaries)
+                    self.assertIn('RESUME_SOURCE_INVALID', sources.values())
                 self.assertEqual(catalog.read_bytes(), b'[')
                 self.assertFalse((local / DISCARD_FILE).exists())
 
@@ -621,7 +630,7 @@ class Extra(unittest.TestCase):
         law.save(failed.errors_path, {'02': 'FAILED'})
 
         def old_summaries(out):
-            omitted = {*EXTRA_DIAGNOSTIC_DEFAULTS, 'catalog_checked', 'catalog_new_ids', 'catalog_observed_total', 'retry_pending', 'failed_reasons'}
+            omitted = {'unreceived', 'unreceived_blank', *EXTRA_DIAGNOSTIC_DEFAULTS, 'catalog_checked', 'catalog_new_ids', 'catalog_observed_total', 'retry_pending', 'failed_reasons'}
             return {target: {key: value for key, value in row.items() if key not in omitted}
                     for target, row in summaries(out).items()}
 
@@ -844,8 +853,8 @@ class Extra(unittest.TestCase):
                     self.assertEqual(sources['detc'], '캐시')
                     self.assertEqual(Checkpoint(restored, 'expc').detail_state(), original.detail_state())
                     law.save(cp.detail_state_path, broken)
-                    with self.assertRaisesRegex(ValueError, '^RESUME_SOURCE_INVALID$'):
-                        restore(restored, dest, 'fixture', verify, summaries)
+                    sources = restore(restored, dest, 'fixture', verify, summaries)
+                    self.assertIn('RESUME_SOURCE_INVALID', sources.values())
                 self.assertIn('EXTRA_LOCAL_CHECKPOINT_DISCARDED expc EXTRA_CHECKPOINT_INVALID 1', log.getvalue())
                 self.assertEqual(other.read_bytes(), kept)
 
@@ -902,6 +911,112 @@ class Extra(unittest.TestCase):
         self.assertTrue(released['detc']['halted'])
         self.assertFalse((dest / 'detc.zip').exists())
         self.assertEqual(summaries(self.out)['detc']['remaining'], 0)
+
+    def test_unreceived_numbers_privacy_order_and_legacy_publication(self):
+        ids = ['10', '2', '3']
+        page = listing('detc', ids)
+        rows = page['DetcSearch']['Detc']
+        rows[0]['사건번호'] = 'user@example.invalid'
+        rows[1]['사건번호'] = CREDENTIAL
+        del rows[2]['사건번호']
+        with patch.dict(os.environ, LAW_OC=CREDENTIAL):
+            self.run_collect([listing('expc', []), page, detail('detc', '10', 전문=''),
+                              detail('detc', '3', 전문='user@example.invalid'), detail('detc', '2', 전문='')])
+        cp = Checkpoint(self.out, 'detc')
+        self.assertEqual(cp.numbers, dict.fromkeys(ids, ''))
+        old = summaries(self.out)
+        for t in SCHEMAS:
+            del old[t]['unreceived'], old[t]['unreceived_blank']
+        law.save(self.out / 'published.json', old)
+        dest = self.root / 'release'
+        manifest = package(self.out, dest, self.root / 'scan')
+        self.assertNotIn('unreceived', manifest['targets']['trty'])
+        row = manifest['targets']['detc']
+        self.assertEqual(row['unreceived_blank'], 3)
+        self.assertEqual([(e['id'], e['status']) for e in row['unreceived']],
+                         [('2', 'FAILED'), ('3', 'EXCLUDED'), ('10', 'FAILED')])
+        row['unreceived'].pop()
+        law.save(dest / 'manifest.json', manifest)
+        with self.assertRaisesRegex(ValueError, 'UNRECEIVED'):
+            verify(dest)
+
+    def test_legacy_backfill_resumes_after_daily_cap(self):
+        ids = list(map(str, range(1, 102)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=101, page=3))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        self.assertEqual(summaries(self.out)['detc']['unreceived_blank'], 101)
+        page = listing('detc', ids[:100], 101)
+        with patch('bblove_extra_collect.TARGETS', ('detc',)), patch.object(
+                law.time, 'monotonic', side_effect=iter(range(100, 5000, 2))):
+            def run(answers, day, limit):
+                transport = Transport(answers)
+                client = ExtraClient(CREDENTIAL, transport=transport, daily=law.DailyCalls(self.out, limit))
+                with patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST)):
+                    collect(client, self.out, day)
+                return transport.list_pages
+            self.assertEqual(run([page, page], TODAY, 2), [1, 1])
+            self.assertEqual(summaries(self.out)['detc']['unreceived_blank'], 1)
+            self.assertEqual(run([page, listing('detc', ['101'], 101)], TOMORROW, 3), [1, 2])
+            self.assertEqual(run([page], TOMORROW + timedelta(days=1), 3), [1])
+        row = package(self.out, self.root / 'release', self.root / 'scan')['targets']['detc']
+        self.assertEqual(row['unreceived_blank'], 0)
+        self.assertEqual(row['unreceived'][-1]['case_no'], '가-101')
+        self.assertEqual(row['unreceived'][0]['reason'], '')
+
+    def test_recheck_preserves_remaining_and_observes_30_and_90_days(self):
+        cp = Checkpoint(self.out, 'detc')
+        ids = ['1', '2', '3']
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=3, page=2, numbers={}, backfill=0))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons={
+            '1': MISSING_ROOT, '2': RETRIES_EXHAUSTED, '3': 'EXTRA_DETAIL_FIELDS_EMPTY'}))
+        page = listing('detc', ids)
+        def run(n, answers):
+            def check(transport, request, timeout):
+                self.assertEqual(Checkpoint(self.out, 'detc').counts()['remaining'], 0)
+                return original(transport, request, timeout)
+            original = Transport.__call__
+            with patch.object(Transport, '__call__', check):
+                return self.run_collect([page, listing('expc', []), *answers] if n == 0 else
+                                        [listing('expc', []), page, *answers], day=TODAY + timedelta(days=n))
+        run(0, [detail('detc', '3', 전문='')])
+        run(29, [])
+        run(30, [detail('detc', '2'), detail('detc', '1')])
+        run(89, [])
+        run(90, [detail('detc', '3')])
+        self.assertEqual(summaries(self.out)['detc']['received'], 3)
+
+    def test_fifty_rechecks_charge_every_transport_before_backfill(self):
+        ids = list(map(str, range(1, 52)))
+        cp = Checkpoint(self.out, 'detc')
+        law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=51, page=2))
+        law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
+        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        page = listing('detc', ids)
+        day = TODAY
+        limit = extra_daily_ceiling(day)
+        daily = law.DailyCalls(self.out, limit, ceiling=extra_daily_ceiling)
+        answers = [page]
+        for sid in reversed(ids[1:]):
+            answers.extend([*HTML_ERRORS[:3], detail('detc', sid, 전문='')])
+        answers.append(page)
+        transport = Transport(answers)
+        clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))
+        clock.start()
+        self.addCleanup(clock.stop)
+        client = ExtraClient(CREDENTIAL, transport=transport, daily=daily)
+        attempts = {}
+        with patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST)), patch(
+                'bblove_extra_collect.TARGETS', ('detc',)):
+            law.save(daily.path, dict(date=day.isoformat(), calls=limit - 202))
+            collect(client, self.out, day, attempts=attempts)
+            self.assertEqual(attempts['detc'], {'list': 2, 'detail': 200})
+            self.assertEqual(len(transport.calls), 202)
+            self.assertEqual(transport.calls[-1][0], 'lawSearch.do')
+            with self.assertRaisesRegex(PilotBlocked, law.DAILY_CALL_CAP):
+                daily.reserve()
+            self.assertEqual(Checkpoint(self.out, 'detc').prepare_rechecks(day), 50)
 
     def test_downward_override_and_scheduled_budget(self):
         monday = date(2026, 11, 30)

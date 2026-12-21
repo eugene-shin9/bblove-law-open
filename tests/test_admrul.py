@@ -452,7 +452,9 @@ class AdminRules(unittest.TestCase):
         _, first = self.collected(Fake(rows))
         originals = {e['path']: (self.raw / e['path']).read_bytes() for e in first['documents']}
         baseline = self.raw / A.LAST_COMPLETE_COUNT
-        self.assertEqual(json.loads(baseline.read_bytes()), 6)
+        self.assertEqual(json.loads(baseline.read_bytes()), {'scope': A.SCOPE, 'count': 6})
+        with patch.object(A, 'SCOPE', 'different'):
+            self.assertIsNone(A.last_complete_count(self.raw))
         next_day = '20261017'
         client = Fake(rows[:2])
         self.assertFalse(A.collect(client, self.raw, next_day))
@@ -462,7 +464,7 @@ class AdminRules(unittest.TestCase):
                          (False, 'RUN_FAILURE ADMRUL_SCOPE_SHRANK',
                           {'document_failures': 0, 'limit': 5, 'pending': 2}))
         self.assertFalse(A.only_budget(self.raw))
-        self.assertEqual(json.loads(baseline.read_bytes()), 6)
+        self.assertEqual(json.loads(baseline.read_bytes()), {'scope': A.SCOPE, 'count': 6})
         self.assertEqual([ep for ep, _, _ in client.requests], ['lawSearch.do'] * 2)
         self.assertFalse((self.raw / 'catalog.json').exists())
         self.assertFalse((self.raw / 'catalog').exists())
@@ -473,10 +475,10 @@ class AdminRules(unittest.TestCase):
         client = Fake(rows[:3])
         self.assertTrue(A.collect(client, self.raw, next_day))
         self.assertEqual([ep for ep, _, _ in client.requests], ['lawSearch.do'] * 2 + ['lawService.do'])
-        self.assertEqual(json.loads(baseline.read_bytes()), 3)
+        self.assertEqual(json.loads(baseline.read_bytes()), {'scope': A.SCOPE, 'count': 3})
 
         self.assertFalse(A.collect(Fake([row(kind='공고')]), self.raw, '20261018'))
-        self.assertEqual(json.loads(baseline.read_bytes()), 3)
+        self.assertEqual(json.loads(baseline.read_bytes()), {'scope': A.SCOPE, 'count': 3})
         self.assertEqual({p: (self.raw / p).read_bytes() for p in originals}, originals)
 
     def test_legacy_complete_checkpoint_does_not_seed_baseline(self):

@@ -777,10 +777,16 @@ def failure_site(exc):
             'admrul_where': _site(own[-1]) if own else None}
 
 
+EXTRA_FAILURES = ('extra_not_found', 'extra_ambiguous', 'extra_row_invalid')
+
+
 def last_complete_count(out):
     path = out / LAST_COMPLETE_COUNT
     if path.exists():
-        count = strict_json(path.read_bytes())
+        baseline = strict_json(path.read_bytes())
+        if not isinstance(baseline, dict) or baseline.get('scope') != SCOPE:
+            return None
+        count = baseline.get('count')
         if type(count) is int and count > 0:
             return count
     return None
@@ -807,9 +813,13 @@ def collect(client, out, date, kind_counts=None):
                    if e.get('reason') == NOT_YET_EFFECTIVE and e.get('previous_edition_dropped')}
     manifest = {'schema': 2, 'policy': POLICY, 'scope': SCOPE, 'date': date, 'status': 'INCOMPLETE',
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
+    previous_titles = ([e['title'] for e in old.values() if 'title' in e]
+                       if previous.get('status') == 'COMPLETE' else previous.get('last_complete_titles', []))
     progress, extra_editions, observed_codes = {}, set(), {}
+    manifest['last_complete_titles'] = previous_titles
     try:
         extra_titles = load_extra_titles(required=True)
+        manifest['last_complete_titles'] = sorted(set(previous_titles).intersection(extra_titles))
         rows = catalog(client, out, date, kind_counts, extra_titles=extra_titles,
                        progress=progress, extra_editions=extra_editions)
     except DailyLedgerError:
@@ -824,6 +834,7 @@ def collect(client, out, date, kind_counts=None):
             attempt.update(exc.details)
         save(out / 'attempt.json', attempt)
         # Never let a previous complete checkpoint publish after a list failure.
+        manifest.update({k: progress.get(k, []) for k in EXTRA_FAILURES})
         manifest['catalog_failure'] = reason
         if reason == DAILY_CALL_CAP:
             manifest['stop_reason'] = reason
@@ -838,6 +849,7 @@ def collect(client, out, date, kind_counts=None):
                             for key, value in progress.items())
             with open(summary, 'a', encoding='utf-8') as stream:
                 stream.write(f'\n`{line}`\n')
+    manifest.update({k: progress.get(k, []) for k in EXTRA_FAILURES})
     manifest['org_observed'] = public_names(r['소관부처명'] for r in rows)
     for row in rows:
         entry = {'id': row['행정규칙ID'], 'mst': row['행정규칙일련번호'],
@@ -874,6 +886,9 @@ def collect(client, out, date, kind_counts=None):
         if entry['reason'] == NOT_YET_EFFECTIVE and (entry['id'], current) in listed:
             entry.update(current_edition_listed=True, current_edition_mst=current)
     documents = manifest['documents']
+    missing = set(manifest['last_complete_titles']) - {entry['title'] for entry in documents}
+    for title in sorted(missing):
+        print(f'::warning::ADMRUL_EXTRA_MISSING {title}')
     scope_error = scope_failure(len(documents), last_complete_count(out))
     budget = False
     for entry in documents:
@@ -921,7 +936,7 @@ def collect(client, out, date, kind_counts=None):
         {k: e[k] for k in ('id', 'mst', 'title', 'status', 'reason') if k in e}
         for e in documents if e['status'] != 'SUCCESS'])
     if complete:
-        save(out / LAST_COMPLETE_COUNT, len(documents))
+        save(out / LAST_COMPLETE_COUNT, {'scope': SCOPE, 'count': len(documents)})
     return complete
 
 
