@@ -628,7 +628,7 @@ class TreatyTests(unittest.TestCase):
         self.run_collect([*query_responses(['1']), treaty('1', '한글'), treaty('1', 'English'),
                           listing('expc', ['1']), detail('expc', '1'),
                           listing('detc', ['1', '2', '3']), detail('detc', '3'),
-                          detail('detc', '2', 전문='')], limit=13)
+                          detail('detc', '2', 전문='', 결정요지='', 판시사항='')], limit=13)
         folder = self.root / 'release'
         package(self.out, folder, self.root / 'scan')
         other = self.root / 'cache'

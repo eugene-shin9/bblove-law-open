@@ -65,10 +65,18 @@ class DetailRun:
     responses: int = 0
     empty_count: int = 0
     results: Counter = field(default_factory=Counter)
+    interrupted: dict = field(default_factory=dict)
     failures: dict = field(default_factory=dict)
     stopped: set = field(default_factory=set)
 
     def finish(self, out, day):
+        if not self.responses:
+            for cp, entries in self.interrupted.items():
+                for sid, previous in entries.items():
+                    cp.failed_reasons[sid] = 'EXTRA_DETAIL_FIELDS_EMPTY'
+                    cp.pending_review[sid] = True
+                    cp.restore_checked(sid, previous)
+                cp.save_detail_state()
         path = out / OUTAGE_DAYS_FILE
         if self.responses:
             path.unlink(missing_ok=True)
@@ -284,8 +292,7 @@ def normalize(doc, target, sid):
            for key in (schema.title, schema.number, *schema.body)):
         raise ValueError('EXTRA_DETAIL_FIELDS_MISSING')
     if (not all(body[key].strip() for key in (schema.title, schema.number))
-            or not any(body[key].strip() for key in schema.body)
-            or (target == 'detc' and not body['전문'].strip())):
+            or not any(body[key].strip() for key in schema.body)):
         raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
     return {'id': sid, 'target': target, 'date': optional_date(body.get(schema.detail_date)),
             'number': body[schema.number], 'title': body[schema.title],
@@ -366,6 +373,7 @@ class Checkpoint:
             if (not self.listed or self.errors.keys() - self.ids.keys()
                     or any(value not in ('FAILED', 'EXCLUDED') for value in self.errors.values())):
                 raise ValueError('EXTRA_CHECKPOINT_OUTCOMES_INVALID')
+        self.pending_review = {}
         self.checked, self.empty_attempts = {}, {}
         self.retries, self.failed_reasons = self.read_detail_state()
         # Recover an interrupted recheck after the atomic raw write.
@@ -373,6 +381,7 @@ class Checkpoint:
             if self.errors.get(sid) == 'FAILED' and self.raw_path(sid).is_file():
                 del self.errors[sid]
                 self.failed_reasons.pop(sid, None)
+                self.pending_review.pop(sid, None)
                 del self.checked[sid]
                 save(self.errors_path, self.errors)
                 self.save_detail_state()
@@ -410,8 +419,11 @@ class Checkpoint:
             return {}, {}
         try:
             state = strict_json(self.detail_state_path.read_bytes())
+            allowed = {'retries', 'failed_reasons', 'checked', 'empty_attempts'}
+            if self.target == 'detc':
+                allowed.add('pending_review')
             if (not isinstance(state, dict) or not {'retries', 'failed_reasons'} <= state.keys()
-                    or state.keys() - {'retries', 'failed_reasons', 'checked', 'empty_attempts'}
+                    or state.keys() - allowed
                     or any(not isinstance(entries, dict) or entries.keys() - self.ids.keys()
                            for entries in state.values())):
                 raise ValueError('EXTRA_CHECKPOINT_INVALID')
@@ -433,13 +445,28 @@ class Checkpoint:
             self.checked = {sid: canonical_day(day) for sid, day in state.get('checked', {}).items()
                             if sid in reasons}
             self.empty_attempts = {sid: canonical_day(day) for sid, day in state.get('empty_attempts', {}).items()}
+            if self.target == 'detc':
+                legacy = {sid: True for sid, code in reasons.items() if code == 'EXTRA_DETAIL_FIELDS_EMPTY'}
+                self.pending_review = state.get('pending_review', legacy)
+                if self.pending_review.keys() - legacy.keys() or any(
+                        flag is not True for flag in self.pending_review.values()):
+                    raise ValueError('EXTRA_CHECKPOINT_INVALID')
             return retries, reasons
         except (ValueError, RecursionError):
             raise ValueError('EXTRA_CHECKPOINT_INVALID') from None
 
     def detail_state(self):
-        return dict(retries=self.retries, failed_reasons=self.failed_reasons,
-                    checked=self.checked, empty_attempts=self.empty_attempts)
+        state = dict(retries=self.retries, failed_reasons=self.failed_reasons,
+                     checked=self.checked, empty_attempts=self.empty_attempts)
+        if self.target == 'detc':
+            state['pending_review'] = self.pending_review
+        return state
+
+    def restore_checked(self, sid, previous):
+        if previous is None:
+            self.checked.pop(sid)
+        else:
+            self.checked[sid] = previous
 
     def save_detail_state(self):
         save(self.detail_state_path, self.detail_state())
@@ -569,7 +596,7 @@ class Checkpoint:
                 delay = 90
             else:
                 continue
-            if last is None or (day - date.fromisoformat(last)).days >= delay:
+            if sid in self.pending_review or last is None or (day - date.fromisoformat(last)).days >= delay:
                 yield sid
 
     def prepare_rechecks(self, day):
@@ -595,7 +622,8 @@ class Checkpoint:
         day = day.isoformat()
         for sid in ordered:
             recheck = sid in due
-            empty = recheck and self.failed_reasons[sid] == 'EXTRA_DETAIL_FIELDS_EMPTY'
+            review = sid in self.pending_review
+            empty = recheck and not review and self.failed_reasons[sid] == 'EXTRA_DETAIL_FIELDS_EMPTY'
             previous = self.checked.get(sid)
             if empty and run.empty_count >= 50:
                 continue
@@ -605,6 +633,7 @@ class Checkpoint:
             try:
                 if recheck:
                     self.checked[sid] = day
+                    self.pending_review.pop(sid, None)
                     if empty:
                         self.empty_attempts[sid] = day
                         run.empty_count += 1
@@ -615,10 +644,9 @@ class Checkpoint:
             except (ValueError, RecursionError) as exc:
                 if budget_reason(exc):
                     if recheck:
-                        if previous:
-                            self.checked[sid] = previous
-                        else:
-                            self.checked.pop(sid)
+                        self.restore_checked(sid, previous)
+                        if review:
+                            self.pending_review[sid] = True
                         if empty:
                             self.empty_attempts.pop(sid)
                             run.empty_count -= 1
@@ -626,7 +654,18 @@ class Checkpoint:
                     raise
                 code = detail_failure_reason(exc)
                 if recheck:
-                    run.results['empty' if code == 'EXTRA_DETAIL_FIELDS_EMPTY' else 'failed'] += 1
+                    shape = 'other_failed'
+                    if code in RETRYABLE_DETAIL_CODES:
+                        shape = 'request_failed'
+                        if review:
+                            run.interrupted.setdefault(self, {})[sid] = previous
+                    elif code == 'EXTRA_DETAIL_FIELDS_EMPTY':
+                        # Only normalize raises this after validating the body and field types.
+                        schema = SCHEMAS[self.target]
+                        body = object_at(doc, schema.detail_root)
+                        shape = ('blank_body' if body[schema.title].strip() and body[schema.number].strip()
+                                 else 'blank_title_or_number')
+                    run.results[self.target, shape] += 1
                 if code in RETRYABLE_DETAIL_CODES:
                     if recheck:
                         self.record(sid, 'FAILED', code)
@@ -647,7 +686,7 @@ class Checkpoint:
             if excluded:
                 self.record(sid, 'EXCLUDED')
                 if recheck:
-                    run.results['excluded'] += 1
+                    run.results[self.target, 'excluded'] += 1
                     self.failed_reasons.pop(sid)
                     self.checked.pop(sid)
                     self.save_detail_state()
@@ -660,7 +699,16 @@ class Checkpoint:
                     self.save_catalog()
                 write_raw(self.raw_path(sid), raw)
                 if recheck:
-                    run.results['received'] += 1
+                    shape = 'received'
+                    if self.target == 'detc':
+                        body = normalized['body']
+                        shape = 'fulltext'
+                        if not body['전문'].strip():
+                            summary = body['결정요지'].strip()
+                            shape = 'summary_only' if summary else 'holding_only'
+                            if len(summary) + len(body['판시사항'].strip()) < 50:
+                                run.results[self.target, 'short'] += 1
+                    run.results[self.target, shape] += 1
                     del self.errors[sid], self.failed_reasons[sid], self.checked[sid]
                     self.save_outcomes({})
                     self.save_detail_state()

@@ -60,7 +60,7 @@ jobs:
       - name: Offline tests and public-content guard
         if: steps.schedule.outputs.run == 'true' && steps.extra_work.outputs.skip != 'true'
         run: |
-          python -m pip install --disable-pip-version-check -q PyYAML==6.0.3
+          python -m pip install --disable-pip-version-check -q --require-hashes -r .github/pyyaml.txt
           python -I -m unittest discover -s tests
           python -I scripts/repo_guard.py
       - name: Check that the credential is configured

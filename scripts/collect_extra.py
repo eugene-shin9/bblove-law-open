@@ -16,7 +16,7 @@ import zipfile
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'src')]
 
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
-from bblove_extra_collect import (COLLECTION_SECONDS, SCHEMAS, TARGETS,
+from bblove_extra_collect import (COLLECTION_SECONDS, RETRYABLE_DETAIL_CODES, SCHEMAS, TARGETS,
                                  ExtraClient, collect, collection_day, extra_daily_ceiling,
                                  open_checkpoint, safe_number)
 from bblove_law_all import (collector_daily_calls, finish_daily_calls,
@@ -194,7 +194,7 @@ def next_work_day(out, day):
     checkpoints = [open_checkpoint(out, t) for t in SCHEMAS]
     empty_count = sum(d == day.isoformat() for cp in checkpoints for d in cp.empty_attempts.values())
     for checkpoint in checkpoints:
-        if checkpoint.backfill or any(empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
+        if checkpoint.pending_review or checkpoint.backfill or any(empty_count < 50 or checkpoint.failed_reasons[sid] != 'EXTRA_DETAIL_FIELDS_EMPTY'
                                       for sid in checkpoint.due(day)):
             return day
         if not checkpoint.listed or checkpoint.refresh['catalog_checked'] != day.isoformat():
@@ -223,12 +223,21 @@ def run_collection(out, seconds, attempts):
             reason = collect(client, out, collection_day(), attempts=attempts, stopped=stopped,
                              results=results)
         finally:
+            common = ('blank_body', 'blank_title_or_number', 'other_failed', 'request_failed', 'excluded')
+            names = {'detc': ('fulltext', 'summary_only', 'holding_only', *common, 'short'),
+                     'expc': ('received', *common)}
+            shapes = {t: {key: results[t, key] for key in keys} for t, keys in names.items()}
+            print('EXTRA_RECHECK_SHAPES ' + dumps(shapes))
             if summary:
+                counts = Counter(shapes['detc']) + Counter(shapes['expc'])
+                partial = counts['summary_only'] + counts['holding_only']
+                received = counts['fulltext'] + partial + counts['received']
+                total = received + sum(counts[key] for key in common)
                 with open(summary, 'a', encoding='utf-8') as stream:
-                    stream.write(f"\n다시 확인 {sum(results.values())}건 → 받음 {results['received']} / "
-                                 f"또 비어 있음 {results['empty']} / 요청 실패 {results['failed']} / "
-                                 f"개인정보 제외 {results['excluded']}\n")
-                with open(summary, 'a', encoding='utf-8') as stream:
+                    stream.write(f"\n다시 확인 {total}건 → 받음 {received}(그중 헌재 전문 없음 {partial}) / "
+                                 f"내용 전혀 없음 {counts['blank_body']} / 제목·사건번호 빔 {counts['blank_title_or_number']} / "
+                                 f"요청 실패 {counts['request_failed']} / 그 밖 실패 {counts['other_failed']} / "
+                                 f"개인정보 제외 {counts['excluded']}\n")
                     for target in SCHEMAS:
                         if target in stopped:
                             stream.write(f'\n- {target} · 연속 실패로 멈춤\n')
@@ -253,9 +262,16 @@ def report(out):
             if error := row.get('error'):
                 stream.write(f'\n- trty 실패 · {error}\n')
             total = '확인 전' if row['total'] is None else row['total']
+            breakdown = ''
+            if target in SCHEMAS and row['failed']:
+                reasons = row['failed_reasons']
+                empty = reasons.get('EXTRA_DETAIL_FIELDS_EMPTY', 0)
+                requests = sum(reasons.get(code, 0) for code in RETRYABLE_DETAIL_CODES)
+                other = row['failed'] - empty - requests
+                breakdown = f'(빈 칸 {empty} · 요청 실패 {requests} · 그 밖 {other})'
             remaining = '확인 전' if row['remaining'] is None else row['remaining']
             stream.write(f"\n- {target} · 목록 {row['listed']}/{total} · 받은 {row['received']} · "
-                         f"남은 {remaining} · 실패 {row['failed']} · 개인정보 제외 {row['excluded']}")
+                         f"남은 {remaining} · 실패 {row['failed']}{breakdown} · 개인정보 제외 {row['excluded']}")
             if row['halted']:
                 stream.write(' · 개인정보 관문 5% 초과로 게시 중단')
             stream.write('\n')
