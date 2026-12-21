@@ -53,3 +53,45 @@ class LoadTests(unittest.TestCase):
         self.assertEqual(reports[0], reports[1])
         self.assertIn(b'ROW_TOO_LARGE', reports[0])
         self.assertFalse(verified[2])
+
+    def inventory(self, ids, *, truncate=False, stalled=False):
+        queries = []
+
+        def execute(command):
+            sql = command[-1]
+            rows = []
+            if sql.startswith('SELECT id'):
+                cursor = sql.split("'")[1]
+                limit = int(sql.rstrip(';').split()[-1])
+                queries.append((cursor, limit))
+                page = [sid for sid in ids if sid > cursor][:limit]
+                if truncate and not cursor:
+                    page = page[:1]
+                if stalled and cursor:
+                    page = [cursor]
+                rows = [{'id': sid} for sid in page]
+            return [dict(results=rows, meta=dict(rows_written=0, size_after=1, rows_read=999))]
+
+        self.load(execute, tables=('tribunal_decisions',))
+        receipt = json.loads((self.source / 'd1-loaded.json').read_bytes())
+        self.assertEqual(receipt['ids']['tribunal_decisions'], ids)
+        return queries
+
+    def test_page_boundaries(self):
+        n = loader.REMOTE_ID_PAGE_SIZE
+        ids = sorted(str(i) for i in range(1, n + 2))
+        self.assertEqual(self.inventory([]), [('', n)])
+        self.assertEqual(self.inventory(ids[:-1]), [('', n), (ids[-2], n)])
+        self.assertEqual(self.inventory(ids), [('', n), (ids[-2], n), (ids[-1], 1)])
+
+    def test_page_rejection(self):
+        with self.assertRaisesRegex(ValueError, 'REMOTE_ID_PAGE_TRUNCATED'):
+            self.inventory(['1', '2'], truncate=True)
+        with self.assertRaisesRegex(ValueError, 'REMOTE_ID_PAGE_INVALID'):
+            self.inventory(['invalid'])
+        with self.assertRaisesRegex(ValueError, 'REMOTE_ID_PAGE_INVALID'):
+            self.inventory(sorted(map(str, range(loader.REMOTE_ID_PAGE_SIZE))), stalled=True)
+
+    def test_mixed_ids(self):
+        n = loader.REMOTE_ID_PAGE_SIZE
+        self.assertEqual(self.inventory(['1', 'mofe-2']), [('', n), ('mofe-2', 1)])
