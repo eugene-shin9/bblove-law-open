@@ -177,17 +177,52 @@ python() { return 0; }
 
 
 class PrivilegedTriggers(unittest.TestCase):
-    def check_triggers(self, wf):
+    @staticmethod
+    def reads_secrets(wf, job):
         import re
+        return job.get('secrets') == 'inherit' or re.search(
+            r'\bsecrets\s*[.\[]|\btojson\s*\(\s*secrets\s*\)',
+            str((wf.get('env'), job)), re.I)
+
+    def check_environment(self, wf, job):
+        if self.reads_secrets(wf, job):
+            env = job.get('environment')
+            self.assertIsInstance(env, dict)
+            self.assertEqual(env.get('name'), 'collect')
+            self.assertIs(env.get('deployment'), False)
+        else:
+            self.assertNotIn('environment', job)
+
+    def test_live_environments(self):
+        for path in (ROOT / '.github/workflows').glob('*.y*ml'):
+            wf = load_workflow(path)
+            for name, job in wf['jobs'].items():
+                with self.subTest(path=path.name, job=name):
+                    self.check_environment(wf, job)
+
+    def test_invalid_environments(self):
+        secret = {'env': {'X': '${{ secrets.X }}'}}
+        valid = {'name': 'collect', 'deployment': False}
+        for job in [
+            secret,
+            {**secret, 'environment': {**valid, 'name': 'other'}},
+            {**secret, 'environment': {'name': 'collect'}},
+            {**secret, 'environment': {**valid, 'deployment': True}},
+            {'environment': valid},
+            {'steps': [{'uses': './.github/actions/law-egress',
+                        'with': {'audience': '${{ secrets.TS_AUDIENCE }}'}}]},
+        ]:
+            with self.subTest(job=job), self.assertRaises(AssertionError):
+                self.check_environment({}, job)
+
+    def check_triggers(self, wf):
         events = wf['on']
         events = {events} if isinstance(events, str) else set(events)
         for job in wf['jobs'].values():
             perms = job.get('permissions', wf.get('permissions'))
             writable = (perms != 'read-all' and
                         (not isinstance(perms, dict) or 'write' in perms.values()))
-            secret = re.search(r'\bsecrets\s*[.\[]|\btojson\s*\(\s*secrets\s*\)',
-                               str((wf.get('env'), job)), re.I)
-            if writable or secret or job.get('secrets') == 'inherit':
+            if writable or self.reads_secrets(wf, job):
                 self.assertFalse(events - {'schedule', 'workflow_dispatch'})
 
     def test_live_triggers(self):

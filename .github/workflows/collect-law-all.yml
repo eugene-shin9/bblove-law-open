@@ -20,6 +20,9 @@ concurrency:
   queue: max
 jobs:
   collect:
+    environment:
+      name: collect
+      deployment: false
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 90
