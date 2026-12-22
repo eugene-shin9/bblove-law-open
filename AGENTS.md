@@ -12,6 +12,7 @@
 8. 변경은 브랜치·PR로 한다. main 직접 커밋 금지.
 9. 법제처 요청은 `.github/actions/law-egress`를 거친다. 수집 단계에만 `HTTPS_PROXY`를 주고, Tailscale 설정(`TS_*`)은 main 한정 수동·예약 워크플로에서만 쓴다. tailnet 정보(노드 이름·주소·상태 출력)는 로그에 남기지 않는다.
 10. PR 전 시험은 GITHUB_ACTIONS=true python3 -m unittest discover -s tests -p 'test_*.py'로도 한 번 돌린다(Actions 전용 분기).
+11. 사람과 에이전트는 커밋 전에 `git config user.email`을 확인하고 작성자와 커밋터 모두 GitHub noreply 주소(`…@users.noreply.github.com`)를 쓴다. 메일 가림 서비스 주소를 포함한 개인 주소는 금지한다. GitHub 웹 병합과 Claude Code가 자동으로 붙이는 noreply 주소는 `scripts/commit_email_guard.py`의 허용 목록을 따른다.
 
 ## Review guidelines
 
@@ -20,7 +21,7 @@ PR 리뷰(Codex 포함)는 아래 기준으로 한다. PR 본문에 적힌 수�
 **P1**(병합 전 반드시 수정):
 
 1. 인증값 노출: `LAW_OC`·토큰 등 인증값이 출력·로그·파일·캐시·아티팩트·Release에 남을 수 있는 경로, `secret_scan.py`를 거치지 않는 업로드·캐시 저장.
-2. 공개 금지 자료: 위 2번 항목(개인 정보, 가족·지인 내용, 질문 기록, 답변 지침·페르소나·지도, 메모·인계 문서)이 커밋·Release·로그에 들어가는 변경.
+2. 공개 금지 자료: 위 2번 항목(개인 정보, 가족·지인 내용, 질문 기록, 답변 지침·페르소나·지도, 메모·인계 문서)이 커밋·Release·로그에 들어가는 변경. `scripts/commit_email_guard.py`가 허용하지 않는 작성자·커밋터 메일 주소의 커밋도 포함한다.
 3. 검사 약화: `repo_guard.py`·`secret_scan.py`의 허용목록·패턴을 넓히거나 끄는 변경, 실패를 무시하게 바꾸는 변경.
 4. 법령 정확성: 조문·시행일·부칙·별표·판본을 틀리게 수집하거나 문서를 말없이 빠뜨릴 수 있는 변경, 수집 범위를 바꾸는 변경.
 5. 호출 한도: 법제처 요청 간격(연속 요청 1초)·동시성 제한을 줄이거나, 수집기별 요일 상한 또는 공개 수집기 합계 하루 6,900회를 넘길 수 있는 변경. 법제처는 하루 한도를 숫자로 공개하지 않으며(짧은 시간 과도한 호출 시 이용 제한), 이 숫자는 스스로 정한 안전선이다.

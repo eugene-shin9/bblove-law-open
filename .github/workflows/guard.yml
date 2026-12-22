@@ -12,6 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -22,3 +23,12 @@ jobs:
         run: python -I -m unittest discover -s tests
       - name: Path allowlist and personal-data patterns
         run: python -I scripts/repo_guard.py
+      - name: Check commit email addresses
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" == pull_request ]]; then
+            python -I scripts/commit_email_guard.py HEAD^1 HEAD^2
+          else
+            python -I scripts/commit_email_guard.py HEAD
+          fi
