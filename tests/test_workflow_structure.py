@@ -174,3 +174,33 @@ python() { return 0; }
         for value in ({}, None, {'VALUE': None}, {'VALUE': ''}):
             with self.subTest(value=value), self.assertRaises(AssertionError):
                 assert_step_envs({'jobs': {'fixture': {'steps': [{'env': value}]}}})
+
+
+class PrivilegedTriggers(unittest.TestCase):
+    def check_triggers(self, wf):
+        import re
+        events = wf['on']
+        events = {events} if isinstance(events, str) else set(events)
+        for job in wf['jobs'].values():
+            perms = job.get('permissions', wf.get('permissions'))
+            writable = (perms != 'read-all' and
+                        (not isinstance(perms, dict) or 'write' in perms.values()))
+            secret = re.search(r'\bsecrets\s*[.\[]|\btojson\s*\(\s*secrets\s*\)',
+                               str((wf.get('env'), job)), re.I)
+            if writable or secret or job.get('secrets') == 'inherit':
+                self.assertFalse(events - {'schedule', 'workflow_dispatch'})
+
+    def test_live_triggers(self):
+        for path in (ROOT / '.github/workflows').glob('*.y*ml'):
+            with self.subTest(path=path.name):
+                self.check_triggers(load_workflow(path))
+
+    def test_unsafe_push(self):
+        for job in [{'permissions': {}, 'env': {'X': expr}} for expr in
+                    ('secrets.X', "secrets['X']", 'toJSON(secrets)')] + [
+                        {'permissions': {}, 'secrets': 'inherit'}, {}, {'permissions': 'write-all'}]:
+            with self.subTest(job=job), self.assertRaises(AssertionError):
+                self.check_triggers({'on': 'push', 'jobs': {'example': job}})
+        with self.assertRaises(AssertionError):
+            self.check_triggers({'on': ['push'], 'permissions': {'actions': 'write'},
+                                 'jobs': {'example': {}}})
