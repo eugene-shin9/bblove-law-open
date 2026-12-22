@@ -911,8 +911,8 @@ class Extra(unittest.TestCase):
         rows[1]['사건번호'] = CREDENTIAL
         del rows[2]['사건번호']
         with patch.dict(os.environ, LAW_OC=CREDENTIAL):
-            self.run_collect([listing('expc', []), page, detail('detc', '10', 전문=''),
-                              detail('detc', '3', 전문='user@example.invalid'), detail('detc', '2', 전문='')])
+            self.run_collect([listing('expc', []), page, detail('detc', '10', 전문='', 결정요지='', 판시사항=''),
+                              detail('detc', '3', 전문='user@example.invalid'), detail('detc', '2', 전문='', 결정요지='', 판시사항='')])
         cp = Checkpoint(self.out, 'detc')
         self.assertEqual(cp.numbers, dict.fromkeys(ids, ''))
         old = summaries(self.out)
@@ -960,7 +960,7 @@ class Extra(unittest.TestCase):
         ids = ['1', '2', '3']
         law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=3, page=2, numbers={}, backfill=0))
         law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
-        law.save(cp.detail_state_path, dict(retries={}, failed_reasons={
+        law.save(cp.detail_state_path, dict(pending_review={}, retries={}, failed_reasons={
             '1': MISSING_ROOT, '2': RETRIES_EXHAUSTED, '3': 'EXTRA_DETAIL_FIELDS_EMPTY'}))
         page = listing('detc', ids)
         def run(n, answers):
@@ -971,7 +971,7 @@ class Extra(unittest.TestCase):
             with patch.object(Transport, '__call__', check):
                 return self.run_collect([page, listing('expc', []), *answers] if n == 0 else
                                         [listing('expc', []), page, *answers], day=TODAY + timedelta(days=n))
-        run(0, [detail('detc', '3', 전문='')])
+        run(0, [detail('detc', '3', 전문='', 결정요지='', 판시사항='')])
         run(29, [])
         run(30, [detail('detc', '2'), detail('detc', '1')])
         run(89, [])
@@ -983,10 +983,10 @@ class Extra(unittest.TestCase):
         cp = Checkpoint(self.out, 'detc')
         law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=count, page=2, numbers={}, backfill=0))
         law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
-        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        law.save(cp.detail_state_path, dict(pending_review={}, retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
         answers = [listing('detc', ids), *(HTML_ERRORS * failures)]
         if failures < 10:
-            answers.append(detail('detc', '1', 전문=''))
+            answers.append(detail('detc', '1', 전문='', 결정요지='', 판시사항=''))
         summary = self.root / 'summary'
         clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))
         clock.start()
@@ -1026,14 +1026,14 @@ class Extra(unittest.TestCase):
         cp = Checkpoint(self.out, 'detc')
         law.save(cp.catalog_path, dict(ids=dict.fromkeys(ids), total=51, page=2))
         law.save(cp.errors_path, dict.fromkeys(ids, 'FAILED'))
-        law.save(cp.detail_state_path, dict(retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
+        law.save(cp.detail_state_path, dict(pending_review={}, retries={}, failed_reasons=dict.fromkeys(ids, 'EXTRA_DETAIL_FIELDS_EMPTY')))
         page = listing('detc', ids)
         day = TODAY
         limit = extra_daily_ceiling(day)
         daily = law.DailyCalls(self.out, limit, ceiling=extra_daily_ceiling)
         answers = [page]
         for sid in reversed(ids[1:]):
-            answers.extend([*HTML_ERRORS[:3], detail('detc', sid, 전문='')])
+            answers.extend([*HTML_ERRORS[:3], detail('detc', sid, 전문='', 결정요지='', 판시사항='')])
         answers.append(page)
         transport = Transport(answers)
         clock = patch.object(law.time, 'monotonic', side_effect=iter(range(100, 10000, 2)))

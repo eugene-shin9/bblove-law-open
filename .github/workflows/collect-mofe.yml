@@ -62,7 +62,7 @@ jobs:
           python-version: '3.12'
       - name: Install the YAML parser the workflow-contract tests use (pinned)
         if: steps.schedule.outputs.run == 'true'
-        run: python -m pip install --disable-pip-version-check -q PyYAML==6.0.3
+        run: python -m pip install --disable-pip-version-check -q --require-hashes -r .github/pyyaml.txt
       - name: Offline tests and public-content guard before any request
         if: steps.schedule.outputs.run == 'true'
         run: |
