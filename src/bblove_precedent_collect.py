@@ -26,7 +26,7 @@ import tempfile
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
-                            collector_daily_calls, finish_daily_calls, save, stamp, today)
+                            collector_daily_calls, finish_daily_calls, now, save, stamp, today)
 from bblove_quality import credential_markers
 from bblove_precedent_scope import tax_reasons
 from bblove_storage import digest, strict_json
@@ -784,6 +784,68 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
             checkpoint(force=True)
 
 
+def reset_increment(out, m, target):
+    catalogs = m['catalogs']
+    inc = m['incremental']
+    number = inc['round']
+    path = out / 'manifest.json'
+
+    def active(item):
+        return item.get('target') == target and item.get('round') == number
+    removed = [d for d in m.get('documents', []) if active(d)]
+    # Details normally start only after every listing completes. Fail closed for
+    # an unexpected mixed state: removing its pages would orphan cached details.
+    if any('sha256' in d for d in removed):
+        return None
+    pages = [p for p in m.get('pages', []) if active(p)]
+    m['pages'] = [p for p in m.get('pages', []) if not active(p)]
+    m['documents'] = [d for d in m.get('documents', []) if not active(d)]
+    previous = catalogs[target]['increments'][-1]
+    catalogs[target]['increments'][-1] = {'next_page': 1, 'complete': False,
+        **{k: previous[k] for k in ('overlap_rule', 'overlap_limit', 'full_scan') if k in previous}}
+    inc['new_documents'] -= len(removed)
+    inc['per_target'][target] -= len(removed)
+    m.pop('stop_reason', None)
+    # Commit the inventory first; collector crash recovery removes orphan pages.
+    save_manifest(path, m)
+    for page in pages:
+        (out / page['path']).unlink(missing_ok=True)
+    return target
+
+
+def decc_history(out, manifest):
+    """Return confirmed absences and the latest exhaustive round in verified pages."""
+    catalog = manifest['catalogs']['decc']
+    rounds = [catalog] + catalog.get('increments', [])
+    pages = [[] for _ in rounds]
+    for page in manifest['pages']:
+        if page['target'] == 'decc':
+            pages[page.get('round', 0)].append(page)
+    present = set()
+    for number in reversed(range(len(rounds))):
+        ids = {identifier(row, 'decc') for page in pages[number]
+               for row in strict_json((out / page['path']).read_bytes())['rows']}
+        present.update(ids)
+        if len(ids) == rounds[number].get('total'):
+            known = {d['id'] for d in manifest['documents'] if d['target'] == 'decc'}
+            return len(known - present), number
+    return 0, None
+
+
+def decc_budget(client, inc, pages, *, required):
+    daily = getattr(client, 'daily', None)
+    if daily is None:
+        return True
+    daily.reserve()  # Synchronize peer usage without charging or stopping for the whole scan.
+    remaining = daily.effective_limit(now().date()) - daily.report()
+    if pages + 100 <= remaining:
+        return True
+    if not required:
+        return False
+    inc.update(remaining_pages=pages, remaining_calls=remaining)
+    raise CollectionPaused('FULL_LISTING_DEFERRED')
+
+
 def collect(client, out, date, scope='all', stop=None, account=None, clock=time.monotonic,
             retry_failed='transient', skipped_failures=None, incremental=False, min_days=1, transient_limit=TRANSIENT_RETRY_LIMIT, targets=None, reconcile=False, overlap_limit=2, refresh_limit=500):
     """Resume one pass; report skipped permanent failures separately from the manifest.
@@ -917,6 +979,18 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
             state = manifest['catalogs'].setdefault(target, {'next_page': 1, 'complete': False})
             if active_inc:
                 state = state['increments'][-1]
+            decc_round = active_inc and targets == ('decc',) and not inc.get('full_scan')
+            if decc_round and not state['complete']:
+                inc.pop('remaining_pages', None)
+                inc.pop('remaining_calls', None)
+                restart = state['next_page'] > 1 and state.get('started_on') != date
+                if state.get('full_scan') and 'total' in state:
+                    done = 0 if restart else state['next_page'] - 1
+                    decc_budget(client, inc, (state['total'] + 99) // 100 - done, required=True)
+                if restart:
+                    if not reset_increment(out, manifest, target):
+                        raise ValueError('CACHE_INVENTORY_MISMATCH')
+                    state = manifest['catalogs'][target]['increments'][-1]
             prior = {e['id'] for e in manifest['documents'] if e['target'] == target and e.get('round', 0) < inc['round']} if active_inc else set()
             round_seen = {identifier(row, target) for p in manifest['pages'] if active_inc and p['target'] == target and p.get('round') == inc['round'] for row in strict_json((out / p['path']).read_bytes())['rows']}
             known = {e['id'] for e in manifest['documents'] if e['target'] == target}
@@ -988,12 +1062,21 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                         state.pop('overlap_page', None)
                     overlap_done = (not state.get('full_scan') and 'overlap_page' in state
                                     and page - state['overlap_page'] + 1 >= state.get('overlap_limit', 2))
-                    if overlap_done and targets == ('decc',) and len(known) != total:
-                        # Finish this listing to establish which old IDs are absent.
-                        state['full_scan'] = True
-                        overlap_done = False
                 seen_count = len(round_seen) if active_inc else len(known)
-                state.update(total=total, next_page=page + 1, complete=seen_count == total or overlap_done)
+                state.update(total=total, next_page=page + 1, complete=seen_count == total)
+                if decc_round and page == 1:
+                    state['started_on'] = date
+                if decc_round and overlap_done and not state['complete']:
+                    missing, last_full = decc_history(out, manifest)
+                    required = len(known) - missing != total
+                    periodic = last_full is not None and inc['round'] - last_full >= 7
+                    if required or periodic:
+                        # Persist the mandatory scan even if the budget check pauses it.
+                        state['full_scan'] = required
+                        if decc_budget(client, inc, (total + 99) // 100 - page, required=required):
+                            state['full_scan'] = True
+                            overlap_done = False
+                state['complete'] |= overlap_done
                 checkpoint_now(force=state['complete'])
         if active_inc or 'last_catalog_date' not in manifest:
             manifest['last_catalog_date'] = date

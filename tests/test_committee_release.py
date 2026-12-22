@@ -318,3 +318,110 @@ class CommitteeReleaseTests(unittest.TestCase):
                 self.assertEqual(step['with']['subject-path'],'release-decc/*')
                 self.assertIn('always()',step['if'])
         self.assertEqual(wrapper.published_targets([dict(tagName='decc-20261103',isDraft=False)]),set())
+
+
+class ListingHistoryTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.source = self.root / 'source'
+        self.ids = list(range(401))
+        self.day(1, 5, 0)
+
+    def day(self, day, pages, missing, daily=None):
+        client = Hundred({}, self.ids)
+        client.daily = daily
+        with patch.object(client, 'get', wraps=client.get) as get:
+            self.assertTrue(collect(client, self.source, f'202611{day:02}',
+                                    targets=('decc',), incremental=True))
+        dest = self.root / str(day)
+        m = export(self.source, dest)
+        verify(dest)
+        self.assertEqual((m['total'], m['source_total'], m['source_reconcile']['disappeared']),
+                         (len(self.ids)+missing, len(self.ids), missing))
+        self.assertEqual(sum(c.args[0] == 'lawSearch.do' for c in get.call_args_list), pages)
+
+    def test_absences_survive_overlap(self):
+        self.day(2, 2, 0)
+        self.ids.insert(0, 501)
+        self.day(3, 3, 0)
+        first = self.ids.pop()
+        self.day(4, 5, 1)
+        self.day(5, 2, 1)
+        self.day(6, 2, 1)
+        self.ids.insert(0, 502)
+        self.day(7, 3, 1)
+        self.ids.pop()
+        self.day(8, 5, 2)
+        self.ids.append(first)
+        self.day(9, 5, 1)
+
+    def test_periodic_scan_waits_for_budget(self):
+        from bblove_law_all import DailyCalls
+        self.ids[350] = 700
+        for day in range(2, 8):
+            self.day(day, 2, 0)
+        self.day(8, 2, 0, DailyCalls(self.root, 102))
+        self.day(9, 5, 1, DailyCalls(self.root, 103))
+        self.day(10, 2, 1)
+
+    def test_defer_leaves_fulltext_running(self):
+        from bblove_law_all import DailyCalls
+        self.ids.pop()
+        remote = Mock(available_limit=None)
+        def reserve(day, used, limit, needed):
+            remote.day, remote.available_limit = day, 3
+            return used
+        remote.reserve.side_effect = reserve
+        daily = DailyCalls(self.root, 3000, remote)
+        client = Hundred({}, self.ids)
+        client.daily = daily
+        def charged(endpoint, params, **kwargs):
+            daily.reserve(consume=True)
+            return Hundred.get(client, endpoint, params, **kwargs)
+        client.get = charged
+        delta = self.root/'fulltext-delta/fulltext-delta/fulltext-delta-manifest.json'
+        delta.parent.mkdir(parents=True)
+        delta.write_text(json.dumps(dict(status='READY', documents=[], withdrawn=[])))
+        argv = ['collect', '--fulltext-out', str(self.root/'ft'), '--resume-summary', 'COMPLETE', '--committee', '--fulltext',
+                '--committee-out', str(self.source), '--out', str(self.root/'summary')]
+        env = dict(LAW_OC='synthetic', GITHUB_OUTPUT=str(self.root/'outputs'),
+                   GITHUB_STEP_SUMMARY=str(self.root/'log'), FULLTEXT_READY='success')
+        with (patch.dict(os.environ, env), patch.object(sys, 'argv', argv),
+              patch.object(wrapper, 'today', return_value='20261102'),
+              patch.object(wrapper, 'collector_daily_calls', return_value=daily),
+              patch.object(wrapper, 'Client', return_value=client) as factory,
+              patch.object(wrapper, 'summary', return_value={}),
+              patch.object(wrapper, 'collect_fulltext', return_value='COMPLETE') as fulltext,
+              contextlib.redirect_stdout(io.StringIO())):
+            for attempt in (1, 2):
+                self.assertEqual(wrapper.main(), 0)
+                self.assertEqual(fulltext.call_count, attempt)
+                self.assertEqual(factory.call_count, attempt)
+                self.assertEqual(client.calls, 2)
+                self.assertFalse(daily.stopped)
+        self.assertIn('fulltext_outcome=COMPLETE', (self.root/'outputs').read_text())
+        self.assertIn('committee_complete=false', (self.root/'outputs').read_text())
+        self.assertIn('재결례 전체 목록 미룸 · 남은 쪽 2 · 남은 호출 1', (self.root/'log').read_text())
+        self.day(3, 4, 1, DailyCalls(self.root/'later', 104))
+        self.day(4, 2, 1)
+
+    def test_restart_full_listing_and_legacy_history(self):
+        self.ids.pop()
+        client = Hundred({}, self.ids)
+        collect(client, self.source, '20261102', targets=('decc',), incremental=True,
+                stop=lambda: 'TIME_BUDGET' if client.calls == 3 else None)
+        path = self.source/'manifest.json'
+        m = json.loads(path.read_bytes())
+        state = m['catalogs']['decc']['increments'][-1]
+        self.assertTrue(state['full_scan'])
+        self.assertEqual(state['next_page'], 4)
+        state.pop('started_on')
+        path.write_text(json.dumps(m))
+        self.ids[5] = 900
+        self.day(3, 4, 2)
+        m = json.loads(path.read_bytes())
+        m['catalogs']['decc']['increments'][-1].pop('started_on')
+        path.write_text(json.dumps(m))
+        self.day(4, 2, 2)

@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 import unicodedata
-from bblove_precedent_collect import validated, verify_cache, committee_url, identifier
+from bblove_precedent_collect import validated, verify_cache, committee_url, decc_history
 from bblove_storage import digest, strict_json
 from bblove_v107_pilot import check_date
 
@@ -157,16 +157,6 @@ def check_counts(manifest, increment_totals=None):
         fail('COMMITTEE_SOURCE_TOTAL')
 
 
-def disappeared_from_source(source, manifest, round_number, source_total):
-    """Count absences only when verified pages cover the entire latest listing."""
-    current = {identifier(row, 'decc') for page in manifest['pages']
-               if page['target'] == 'decc' and page.get('round', 0) == round_number
-               for row in strict_json((source / page['path']).read_bytes())['rows']}
-    if len(current) != source_total:
-        return 0  # An overlap stop proves nothing about IDs farther down the list.
-    return len({entry['id'] for entry in manifest['documents']} - current)
-
-
 def export(source, dest):
     source, dest = Path(source), Path(dest)
     m = strict_json((source / 'manifest.json').read_bytes())
@@ -195,8 +185,7 @@ def export(source, dest):
     catalog = m['catalogs']['decc']
     increment_totals = [snapshot['total'] for snapshot in catalog.get('increments', [])]
     source_total = increment_totals[-1] if increment_totals else catalog['total']
-    disappeared = (disappeared_from_source(source, m, len(increment_totals), source_total)
-                   if source_total < total else 0)
+    disappeared, _ = decc_history(source, m)
     # Duplicates within a round are rejected by verify_cache. Repeated IDs across rounds
     # already share one cached document. Excluded records still count toward total.
     manifest = dict(kind=KIND, format_version=1, total=total, accepted=len(accepted), excluded=excluded,

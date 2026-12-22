@@ -238,6 +238,21 @@ class ExtraRules(unittest.TestCase):
             A.build(regular, self.dest)
             self.assertEqual(A.verify(self.dest)['documents'], 2)
 
+    def test_title_search_summary_codes(self):
+        item = extra_row()
+        sid = item['행정규칙일련번호']
+        for i, (code, expected) in enumerate(((' B550021 ', 'B550021'), (1240000, '1240000'))):
+            summary = self.root / f'summary-{i}'
+            with (patch.object(A, 'load_extra_titles', return_value=(TITLE,)),
+                  patch.dict(A.os.environ, GITHUB_STEP_SUMMARY=str(summary))):
+                client = ExtraFake({TITLE: [item]}, details={sid: extra_detail(item, code)})
+                out = self.root / str(i)
+                self.assertTrue(A.collect(client, out, DATE))
+                entry = json.loads((out / 'manifest.json').read_bytes())['documents'][-1]
+                self.assertEqual(entry['status'], 'SUCCESS')
+                self.assertIn('extra_org_codes=' + json.dumps({'통계청': expected}, ensure_ascii=False),
+                              summary.read_text())
+
     def test_title_search_rejects_wrong_ministry_and_invalid_detail_code(self):
         item = extra_row()
         sid = item['행정규칙일련번호']
@@ -245,14 +260,19 @@ class ExtraRules(unittest.TestCase):
             (extra_detail({**item, '소관부처명': '관세청', '행정규칙종류': '고시'}, CODE),
              'ADMRUL_METADATA_MISMATCH'),
             (extra_detail(item, ''), 'ADMRUL_EXTRA_ORG_CODE_INVALID'),
+            *((extra_detail(item, code), 'ADMRUL_EXTRA_ORG_CODE_INVALID')
+              for code in ('b550021', 'B55002', 'B5500212', 'B55 021', 'BB50021', 'B５50021')),
             (extra_detail(item, '코드'), 'ADMRUL_EXTRA_ORG_CODE_INVALID'),
         )):
-            with self.subTest(reason=reason, case=i), patch.object(A, 'load_extra_titles', return_value=(TITLE,)):
+            summary = self.root / f'invalid-{i}'
+            with (self.subTest(reason=reason, case=i), patch.object(A, 'load_extra_titles', return_value=(TITLE,)),
+                  patch.dict(A.os.environ, GITHUB_STEP_SUMMARY=str(summary))):
                 out = self.root / str(i)
                 client = ExtraFake({TITLE: [item]}, details={sid: detail})
                 self.assertTrue(A.collect(client, out, DATE))
                 entry = json.loads((out / 'manifest.json').read_bytes())['documents'][-1]
                 self.assertEqual((entry['status'], entry['reason']), ('FAILED', reason))
+                self.assertIn('extra_org_codes={}', summary.read_text())
 
     def test_organization_catalog_selection_takes_precedence_for_allowlisted_ministry(self):
         agency = row(1, '재정경제부', ALREADY[0], '고시')
