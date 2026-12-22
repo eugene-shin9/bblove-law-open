@@ -718,7 +718,7 @@ def validate_raw(raw, row, date, credential='', removals=None, *, extra_titles=(
         raise ValueError('ADMRUL_NOT_CURRENT')
     org_code = text(basic, '소관부처코드')
     if title_search:
-        if not re.fullmatch(r'[0-9]+', org_code):
+        if not re.fullmatch(r'[0-9]+|[A-Z][0-9]{6}', org_code):
             raise ValueError('ADMRUL_EXTRA_ORG_CODE_INVALID')
         if observed_codes is not None:
             observed_codes.setdefault(org_label(actual['소관부처명']), org_code)

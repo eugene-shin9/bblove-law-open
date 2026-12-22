@@ -72,7 +72,7 @@ def releases(execute, pattern):
 def asset(execute, folder, tag, name, info=None):
     path = folder / name
     execute(['release', 'download', tag, '-R', REPO, '--pattern', name, '--dir', str(folder)])
-    execute(['attestation', 'verify', str(path), '-R', REPO, '--signer-workflow',
+    execute(['attestation', 'verify', str(path), '-R', REPO, '--source-ref', 'refs/heads/main', '--signer-workflow',
              REPO + '/.github/workflows/collect-precedents.yml'])
     if info is not None:
         with path.open('rb') as stream:
@@ -238,7 +238,9 @@ def main():
         elif a.mode=='prepare': prepare(a.source,a.cache,a.dest,os.environ['GITHUB_RUN_ID'],os.environ['GITHUB_RUN_ATTEMPT'])
         else:
             if os.environ.get('SCAN_OUTCOME') != 'success':
-                output(state='FAILED'); return 0
+                outcome = os.environ.get('FULLTEXT_OUTCOME', '')
+                output(state={'SKIPPED': 'SKIPPED', '': 'NOT_RUN'}.get(outcome, 'FAILED'))
+                return 0
             finalize(a.cache,a.source,os.environ.get('PUBLISH_OUTCOME',''),int(os.environ.get('FULLTEXT_DELTA') or '0'),os.environ.get('FULLTEXT_OUTCOME',''),os.environ.get('FULLTEXT_TAG',''))
     except Exception:
         if a.mode=='finalize': output(state='FAILED')

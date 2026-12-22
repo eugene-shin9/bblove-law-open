@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 from bblove_law_all import (Client, DAILY_CALL_CAP, DailyLedgerError, collector_daily_calls,
                             finish_daily_calls, now, scheduled_day_changed, today)  # noqa: E402
 from bblove_precedent_collect import (PERMANENT_FAILURES, collect, collect_fulltext, precedent_daily_ceiling,
-                                      release_documents, save_manifest, verify_cache)  # noqa: E402
+                                      release_documents, reset_increment, verify_cache)  # noqa: E402
 
 from bblove_committee_release import committee_ready  # noqa: E402
 
@@ -69,33 +69,12 @@ def reset_catalog(out, targets=TARGET_ORDER):
     catalogs = m.get('catalogs', {})
     inc = m.get('incremental')
     if inc and inc.get('complete') is False:
-        number = inc['round']
         target = next((t for t in targets if t in catalogs
                        and catalogs[t].get('increments')
                        and not catalogs[t]['increments'][-1].get('complete')), None)
         if target is None:
             return None
-        def active(item):
-            return item.get('target') == target and item.get('round') == number
-        removed = [d for d in m.get('documents', []) if active(d)]
-        # Details normally start only after every listing completes. Fail closed for
-        # an unexpected mixed state: removing its pages would orphan cached details.
-        if any('sha256' in d for d in removed):
-            return None
-        pages = [p for p in m.get('pages', []) if active(p)]
-        m['pages'] = [p for p in m.get('pages', []) if not active(p)]
-        m['documents'] = [d for d in m.get('documents', []) if not active(d)]
-        previous = catalogs[target]['increments'][-1]
-        catalogs[target]['increments'][-1] = {'next_page': 1, 'complete': False,
-            **{k: previous[k] for k in ('overlap_rule', 'overlap_limit', 'full_scan') if k in previous}}
-        inc['new_documents'] -= len(removed)
-        inc['per_target'][target] -= len(removed)
-        m.pop('stop_reason', None)
-        # Commit the inventory first; collector crash recovery removes orphan pages.
-        save_manifest(path, m)
-        for page in pages:
-            (out / page['path']).unlink(missing_ok=True)
-        return target
+        return reset_increment(out, m, target)
     target = next((t for t in targets if t in catalogs and not catalogs[t].get('complete')), None)
     if target is None or any(d.get('target') == target and 'sha256' in d for d in m.get('documents', [])):
         return None
@@ -136,7 +115,7 @@ def run(out, scope, total_seconds, client_factory, clock=time.monotonic, collect
         if not manifest_path.exists():
             return 'FAILED'
         m = json.loads(manifest_path.read_text(encoding='utf-8'))
-        if m.get('stop_reason') == DAILY_CALL_CAP:
+        if m.get('stop_reason') in (DAILY_CALL_CAP, 'FULL_LISTING_DEFERRED'):
             return 'PAUSED'
         if reconcile and m.get('incremental', {}).get('reconciled'):
             return 'RECONCILED'
@@ -306,6 +285,10 @@ def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, m
             path = Path(out) / 'manifest.json'
             if path.exists():
                 m = json.loads(path.read_text())
+                if m.get('stop_reason') == 'FULL_LISTING_DEFERRED' and os.environ.get('GITHUB_STEP_SUMMARY'):
+                    inc = m['incremental']
+                    with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as stream:
+                        stream.write(f"\n재결례 전체 목록 미룸 · 남은 쪽 {inc['remaining_pages']} · 남은 호출 {inc['remaining_calls']}\n")
                 new = m.get('incremental', {}).get('new_documents', len(m['documents']))
                 ready = state in ('COMPLETE', 'PASS_DONE') and committee_ready(m)
             if state in ('COMPLETE', 'PASS_DONE') and not ready:
@@ -326,7 +309,9 @@ def run_fulltext(state, args, deadline, factory, clock=time.monotonic):
     outcome, count = 'SKIPPED', 0
     try:
         remaining = min(args.fulltext_max_seconds, deadline-clock()-1800)
-        if state in ('COMPLETE','PASS_DONE') and remaining > 35 and os.environ.get('FULLTEXT_READY','success') == 'success':
+        if os.environ.get('FULLTEXT_READY', 'success') != 'success':
+            outcome = 'FAILED'
+        elif state in ('COMPLETE','PASS_DONE') and remaining > 35:
             outcome = collect_fulltext(factory,args.out,args.fulltext_out,deadline-1800,today(),
                                       max_seconds=remaining,budget=int(os.environ.get('FULLTEXT_BUDGET_BYTES','8000000000')))
             delta = json.loads((args.fulltext_out.parent/'fulltext-delta/fulltext-delta/fulltext-delta-manifest.json').read_text())

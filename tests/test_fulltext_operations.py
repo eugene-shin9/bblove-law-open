@@ -40,7 +40,7 @@ class FulltextOperationTests(unittest.TestCase):
             self.assertIn('complete=true',result);self.assertIn('committee_outcome=FAILED',result)
             self.assertIn('fulltext_outcome=FAILED',result);self.assertIn('fulltext_delta=0',result)
 
-    def test_reserved_time_and_recovery_failure_skip(self):
+    def test_reserved_time_and_recovery_failure(self):
         with tempfile.TemporaryDirectory() as t:
             args=SimpleNamespace(fulltext_max_seconds=7200,out=Path(t)/'summary',fulltext_out=Path(t)/'cache')
             stage=Path(t)/'fulltext-delta/fulltext-delta/fulltext-delta-manifest.json'
@@ -50,7 +50,26 @@ class FulltextOperationTests(unittest.TestCase):
                 self.assertEqual(call.call_args.kwargs['max_seconds'],2200)
                 self.assertEqual(call.call_args.args[3],3200)
             with patch.dict(os.environ,{'FULLTEXT_READY':'failure'}),patch.object(wrapper,'collect_fulltext') as call:
-                self.assertEqual(wrapper.run_fulltext('COMPLETE',args,20000,None,clock=lambda:0),'SKIPPED');call.assert_not_called()
+                self.assertEqual(wrapper.run_fulltext('COMPLETE',args,20000,None,clock=lambda:0),'FAILED');call.assert_not_called()
+
+    def test_finalize_without_scan_and_schedule_receipt(self):
+        import collection_schedule as schedule
+        import fulltext_release as release
+        from datetime import date
+        for outcome, expected in (('SKIPPED', 'SKIPPED'), ('', 'NOT_RUN'), ('FAILED', 'FAILED'),
+                                  ('COMPLETE', 'FAILED')):
+            with (patch.dict(os.environ, SCAN_OUTCOME='skipped', FULLTEXT_OUTCOME=outcome),
+                  patch.object(sys, 'argv', ['release', 'finalize']), patch.object(release, 'output') as emit):
+                self.assertEqual(release.main(), 0)
+                emit.assert_called_once_with(state=expected)
+        for final in ('SKIPPED', 'NOT_RUN', 'FAILED', 'NO_DELTA', 'PUBLISHED'):
+            for published in ('true', 'false'):
+                with (patch.object(schedule, 'precedent_progress', return_value={'summary_cache_key': 'saved'}),
+                      patch.dict(os.environ, FULLTEXT_OUTCOME='COMPLETE', FULLTEXT_FINAL=final,
+                                 FULLTEXT_SAVED_KEY='fulltext-v2-1-1', COMMITTEE_PUBLISHED=published)):
+                    receipt = schedule.precedent_receipt(date.today())
+                    self.assertEqual('complete_on' in receipt,
+                                     published == 'true' and final in ('PUBLISHED', 'NO_DELTA'))
 
     def test_no_release_and_failed_attestation_do_not_create_cache(self):
         with tempfile.TemporaryDirectory() as t:
@@ -58,9 +77,11 @@ class FulltextOperationTests(unittest.TestCase):
             self.assertEqual(recover(cache,lambda args:'[]'),'EMPTY');self.assertFalse(cache.exists())
             def fail(args):
                 if args[0]=='api':return json.dumps([[{'tag_name':'prec-fulltext-20261103-r1-a1','draft':False,'prerelease':False}]])
-                if args[0]=='attestation':raise ValueError('synthetic rejected attestation')
+                if args[0]=='attestation':
+                    self.assertEqual(args[-4:-1], ['--source-ref', 'refs/heads/main', '--signer-workflow'])
+                    raise ValueError('synthetic rejected attestation')
                 return ''
-            with self.assertRaises(ValueError):recover(cache,fail)
+            with self.assertRaisesRegex(ValueError, 'synthetic rejected attestation'):recover(cache,fail)
             self.assertFalse(cache.exists())
             for status in ('FAILED','SKIPPED','HALTED',''):
                 self.assertEqual(finalize(cache,Path(t),'success',0,status,''),'FAILED')
@@ -77,7 +98,8 @@ class FulltextOperationTests(unittest.TestCase):
         save_step=next(s for s in job['steps'] if s.get('uses','').startswith('actions/cache/save@') and s['with']['key'].startswith('fulltext-v2-'))
         self.assertEqual(save_step['with']['path'],restore['with']['path'])
         self.assertIn("state == 'PUBLISHED'",save_step['if']);self.assertIn("state == 'NO_DELTA'",save_step['if'])
-        self.assertNotIn('FAILED',save_step['if'])
+        for state in ('FAILED', 'SKIPPED', 'NOT_RUN'):
+            self.assertNotIn(state, save_step['if'])
         final=step_by_id(job,'ft_finalize');self.assertIn('FULLTEXT_DELTA',final['env']);self.assertIn('PUBLISH_OUTCOME',final['env'])
 
 
