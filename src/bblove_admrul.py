@@ -792,6 +792,11 @@ def last_complete_count(out):
     return None
 
 
+def restore_count(out, manifest):
+    if manifest['status'] == 'COMPLETE' and manifest.get('scope') == SCOPE:
+        save(out / LAST_COMPLETE_COUNT, {'scope': SCOPE, 'count': len(manifest['documents'])})
+
+
 def scope_failure(count, previous_count):
     if count == 0:
         return 'ADMRUL_SCOPE_EMPTY'

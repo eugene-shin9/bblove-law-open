@@ -148,9 +148,15 @@ def collect(client, out, date, full=False, stop=None):
     out = Path(out)
     manifest_path = out / 'manifest.json'
     previous = strict_json(manifest_path.read_bytes()) if manifest_path.exists() else {}
+    prior = {e['id']: e for e in previous.get('documents', [])}
+    excluded = {e['id']: e for e in previous.get('excluded', [])}
+    full = full or previous.get('status') != 'COMPLETE'
     old = {e['id']: e for e in previous.get('documents', []) if e.get('status') == 'SUCCESS'}
     manifest = dict(schema=SCHEMA, policy=POLICY, date=date, status='INCOMPLETE', started_at=stamp(),
                     source=LIST_URL.split('?')[0], documents=[], pages=0, requests=0, mode='full' if full else 'incremental')
+    if 'pending_loss' in previous:
+        manifest['pending_loss'] = previous['pending_loss']
+    previous_size = 0
     seen, listed = set(), []
     try:
         for page in range(1, MAX_PAGES + 1):
@@ -159,12 +165,19 @@ def collect(client, out, date, full=False, stop=None):
             if not rows:
                 if page == 1:
                     raise ValueError('MOFE_LIST_EMPTY')  # the newest page always has rows
-                break
+                rows = parse_list(client.get(LIST_URL.format(page=page)))
+                if not rows:
+                    if previous_size == 10 and parse_list(client.get(LIST_URL.format(page=page + 1))):
+                        raise ValueError('MOFE_LIST_GAP')
+                    break
+            previous_size = len(rows)
             fresh = [r for r in rows if r['id'] not in seen]
             seen.update(r['id'] for r in rows)
             listed.extend(fresh)
             unchanged = all(old.get(r['id'], {}).get('row') == r for r in rows)
-            if not fresh or (unchanged and not full):
+            if not fresh and full:
+                raise ValueError('MOFE_LIST_DUPLICATE')
+            if not full and (not fresh or unchanged):
                 break
             if stop and stop():
                 raise Budget('COLLECTION_BUDGET_EXHAUSTED')
@@ -173,9 +186,15 @@ def collect(client, out, date, full=False, stop=None):
         if not full:
             # Keep everything collected earlier that this incremental walk did not revisit.
             listed.extend(e['row'] for i, e in old.items() if i not in seen)
+        listed.extend(e['row'] for i, e in prior.items() if i not in seen and i not in old)
+        listed.extend(e['row'] for i, e in excluded.items() if i not in seen)
         for row in listed:
+            item = excluded.get(row['id'])
+            if item and datetime.fromisoformat(date).isocalendar()[:2] == datetime.fromisoformat(item['failed_on'][-1]).isocalendar()[:2]:
+                continue
             entry = dict(id=row['id'], title=row['title'], doc=row['doc'], date=row['date'], row=row,
                          status='PENDING', path=f"raw/{row['id']}.json")
+            failures = (item or prior.get(row['id'], {})).get('failed_on', [])
             cached = old.get(row['id'])
             target = out / entry['path']
             if cached and cached.get('row') == row and target.exists() \
@@ -191,12 +210,20 @@ def collect(client, out, date, full=False, stop=None):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(payload)
                 entry.update(status='SUCCESS', sha256=hashlib.sha256(payload).hexdigest(), collected_at=stamp(), reused=False)
+                excluded.pop(row['id'], None)
             except Budget:
-                entry.update(status='PENDING', reason='COLLECTION_BUDGET_EXHAUSTED')
+                if item:
+                    raise
+                entry.update(status='PENDING', failed_on=failures, reason='COLLECTION_BUDGET_EXHAUSTED')
                 manifest['documents'].append(entry)
                 raise
             except ValueError as exc:
                 entry.update(status='FAILED', reason=str(exc))
+                entry['failed_on'] = sorted(set(failures) | {date})
+                if len(entry['failed_on']) >= 3:
+                    excluded[row['id']] = entry
+                    print(f"::warning::MOFE_DETAIL_EXCLUDED {row['id']}")
+                    continue
             manifest['documents'].append(entry)
         manifest['status'] = 'COMPLETE' if all(e['status'] == 'SUCCESS' for e in manifest['documents']) \
             and manifest['documents'] else 'PARTIAL'
@@ -205,11 +232,14 @@ def collect(client, out, date, full=False, stop=None):
         manifest['stop_reason'] = 'COLLECTION_BUDGET_EXHAUSTED'
         # Entries not reached this run stay reusable next run.
         reached = {e['id'] for e in manifest['documents']}
-        manifest['documents'].extend(dict(e, status='SUCCESS') for i, e in old.items() if i not in reached)
+        manifest['documents'].extend(e for i, e in prior.items() if i not in reached and i not in excluded)
+        manifest['documents'].extend(dict(id=r['id'], row=r, status='PENDING') for r in listed
+                                     if r['id'] not in prior and r['id'] not in reached and r['id'] not in excluded)
     except ValueError as exc:
         manifest['status'] = 'FAILED'
         manifest['stop_reason'] = str(exc)
         manifest['documents'] = previous.get('documents', [])
+    manifest['excluded'] = list(excluded.values())
     manifest['requests'] = client.calls
     manifest['status_counts'] = {s: sum(e['status'] == s for e in manifest['documents']) for s in ('SUCCESS', 'FAILED', 'PENDING')}
     manifest['finished_at'] = stamp()
@@ -239,7 +269,7 @@ def export(out, dest):
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'mofe-export.json').write_text(json.dumps(payload, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     (dest / 'mofe-manifest.json').write_text(json.dumps(
-        {k: v for k, v in manifest.items() if k != 'documents'} | {'documents': len(manifest['documents'])},
+        {k: v for k, v in manifest.items() if k not in ('documents', 'excluded')} | {'documents': len(manifest['documents'])},
         ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return len(items)
 

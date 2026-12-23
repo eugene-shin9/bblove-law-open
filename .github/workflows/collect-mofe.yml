@@ -44,6 +44,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ env.FULL == '--full' }}
         run: python3 -I scripts/collection_schedule.py check mofe
+      - name: Refresh idle resumable checkpoint
+        if: steps.schedule.outputs.run == 'false'
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: auto/mofe
+          key: mofe-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            mofe-v1-
       - name: Restore resumable checkpoint
         if: steps.schedule.outputs.run == 'true'
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -90,10 +99,17 @@ jobs:
           # Only this step goes through the exit node; empty means direct.
           HTTPS_PROXY: ${{ steps.egress.outputs.https-proxy }}
         run: python src/bblove_mofe_collect.py collect --out auto/mofe --seconds 3300 --partial-ok $FULL
+      - name: Verify weekly release baseline
+        if: steps.schedule.outputs.run == 'true' && (steps.collect.outputs.complete == 'true' || steps.weekly_cache.outputs.publish_only == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/recover_weekly_cache.py mofe
       - name: Personal-data pattern scan of the collected text (official replies; fail closed)
         id: pii_scan
         if: steps.schedule.outputs.run == 'true' && always()
-        run: python -I scripts/mofe_pii_scan.py auto/mofe
+        run: |
+          python -I scripts/recover_weekly_cache.py titles
+          python -I scripts/mofe_pii_scan.py auto/mofe
       - name: Save checkpoint
         if: steps.schedule.outputs.run == 'true' && always() && steps.pii_scan.outcome == 'success'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0

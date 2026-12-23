@@ -1,6 +1,7 @@
 """Collect the two official language versions of tax treaties under the extra ledger."""
 from collections import Counter
 from datetime import date, timedelta
+import os
 import re
 from shutil import rmtree
 
@@ -329,6 +330,8 @@ class TreatyCheckpoint:
             self.catalog['pending'] = pending
             self.save_catalog()
         queries = pending['queries']
+        if not queries and pending.get('restart'):
+            pending['day'] = day.isoformat()
         for query in QUERIES:
             entry = queries.get(query, {'total': None, 'ids': {}})
             found = entry['ids']
@@ -360,6 +363,23 @@ class TreatyCheckpoint:
                 previous = self.ids.get(sid)
                 revision = previous[3] if previous and previous[:2] == row[:2] else pending['day']
                 ids[sid] = [*row, revision]
+        totals = self.active['totals'] if self.active else {}
+        empty = not ids or any(totals.get(q) and not e['total'] for q, e in queries.items())
+        reduced = len(ids) * 10 < len(self.ids) * 9
+        prior = pending.get('candidate', {})
+        confirmed = (all(e['total'] for e in queries.values()) and prior.get('ids') == sorted(ids)
+                     and prior['day'] < pending['day'])
+        if empty or (reduced and not confirmed):
+            if not empty and all(e['total'] for e in queries.values()):
+                pending['candidate'] = dict(day=day.isoformat(), ids=sorted(ids))
+            else:
+                pending.pop('candidate', None)
+            pending['queries'] = {}
+            self.save_catalog()
+            if path := os.getenv('GITHUB_STEP_SUMMARY'):
+                with open(path, 'a') as stream:
+                    print('조약 검색 결과 없음' if empty else '조약 목록 감소 재확인 대기', file=stream)
+            raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
         # A same-day migration can change an edition without changing the raw path.
         # Invalidate those receipts only after all new list rows have been checked.
         for sid in ids.keys() & self.ids.keys():

@@ -395,6 +395,21 @@ class TreatyTests(unittest.TestCase):
         self.assertEqual(requests[0]['chrClsCd'], '010203')
         self.assertEqual(len(requests), 3)
 
+    def test_reduction_needs_another_day(self):
+        self.run_collect([*query_responses(['1', '2']), treaty('1', 'Text'), treaty('1', 'Text'),
+                          treaty('2', 'Text'), treaty('2', 'Text'), listing('expc', []), listing('detc', [])])
+        for day in (12, 12, 13):
+            self.run_collect([treaty_list(['1']) for _ in QUERIES], current=SATURDAY.replace(day=day))
+            self.assertEqual(len(TreatyCheckpoint(self.out).ids), 2 if day == 12 else 1)
+
+    def test_empty_week(self):
+        self.run_collect([*query_responses(['1']), treaty('1', 'Text'), treaty('1', 'Text'),
+                          listing('expc', []), listing('detc', [])])
+        for day in (12, 13, 14):
+            self.run_collect([treaty_list([]) for _ in range(6)], current=SATURDAY.replace(day=day))
+            self.assertEqual(set(TreatyCheckpoint(self.out).ids), {'1'})
+            self.assertFalse(summaries(self.out)['trty']['complete'])
+
     def test_weekly_refresh_only_new_or_changed_dates_and_no_other_day_calls(self):
         self.run_collect([*query_responses(['1', '2', '3']),
                           *(treaty(sid, 'Text') for sid in ('1', '2', '3') for _ in LANGUAGES),
@@ -450,13 +465,14 @@ class TreatyTests(unittest.TestCase):
                 law.save(checkpoint, {'active': active, 'pending': unfinished})
                 self.assertEqual(next_work_day(folder, monday.date()), monday.date())
                 # The first request starts a new list on Monday or resumes the four old pages.
-                reason, requests = self.run_collect([treaty_list([])], limit=1,
+                reason, requests = self.run_collect([treaty_list(['1'])], limit=1,
                                                     current=monday, out=folder)
                 self.assertEqual(reason, 'DAILY_CALL_CAP')
                 first_query = '납세' if unfinished else QUERIES[0]
                 self.assertEqual(requests[0]['query'], first_query)
                 tuesday = monday + timedelta(days=1)
                 reason, requests = self.run_collect([*query_responses()[QUERIES.index(first_query) + 1:],
+                                                      treaty('1', 'Text'), treaty('1', 'Text'),
                                                       listing('expc', []), listing('detc', [])],
                                                      current=tuesday, out=folder)
                 self.assertEqual(reason, 'DETAILS_ATTEMPTED')
@@ -487,7 +503,7 @@ class TreatyTests(unittest.TestCase):
             with self.subTest(refresh=refresh):
                 out = self.root / ('refresh' if refresh else 'initial')
                 if refresh:
-                    self.run_collect([*query_responses([]), listing('expc', []), listing('detc', [])], out=out)
+                    self.run_collect([*query_responses(['1']), treaty('1', 'Text'), treaty('1', 'Text'), listing('expc', []), listing('detc', [])], out=out)
                 daily = law.DailyCalls(out, 1, filename='daily-calls-extra.json')
                 with patch.object(law, 'now', return_value=saturday):
                     daily.reserve(consume=True)
@@ -496,12 +512,12 @@ class TreatyTests(unittest.TestCase):
                 self.assertEqual(TreatyCheckpoint(out).catalog['pending'],
                                  {'day': saturday.date().isoformat(), 'queries': {}})
 
-                answers = query_responses([])
+                answers = query_responses(['1'])
                 if not refresh:
-                    answers.extend((listing('expc', []), listing('detc', [])))
+                    answers.extend((treaty('1', 'Text'), treaty('1', 'Text'), listing('expc', []), listing('detc', [])))
                 result, requests = self.run_collect(answers, current=sunday, out=out)
                 self.assertEqual(result, 'DETAILS_ATTEMPTED')
-                self.assertEqual([request['query'] for request in requests if request['target'] == 'trty'],
+                self.assertEqual([request['query'] for request in requests if 'query' in request],
                                  list(QUERIES))
                 self.assertEqual(TreatyCheckpoint(out).active['day'], saturday.date().isoformat())
 
@@ -527,10 +543,10 @@ class TreatyTests(unittest.TestCase):
 
                 restored = self.root / f'restored-{number}'
                 self.assertEqual(restore(restored, dest, TAG, verify, summaries)['trty'], f'Release {TAG}')
-                result, requests = self.run_collect([*query_responses([]), detail('expc', '1'), listing('detc', [])],
+                result, requests = self.run_collect([*query_responses(['1']), treaty('1', 'Text'), treaty('1', 'Text'), detail('expc', '1'), listing('detc', [])],
                                                     current=SATURDAY.replace(day=6), out=restored)
                 self.assertEqual(result, 'DETAILS_ATTEMPTED')
-                self.assertEqual([(r['query'], r['page']) for r in requests if r['target'] == 'trty'],
+                self.assertEqual([(r['query'], r['page']) for r in requests if 'query' in r],
                                  [(query, '1') for query in QUERIES])
                 self.assertNotIn('error', summaries(restored)['trty'])
 

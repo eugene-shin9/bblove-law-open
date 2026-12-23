@@ -104,6 +104,32 @@ class CollectTests(unittest.TestCase):
         details = {r['id']: detail_html(r) for r in rows}
         return rows, FakeTransport(pages, details, fail)
 
+    def test_retry_across_days(self):
+        rows, transport = self.world(n=13, fail=[ntt(2)])
+        for day in ('20261105', '20261105', '20261106'):
+            self.assertFalse(M.collect(client(transport), self.out, day))
+        self.assertTrue(M.collect(client(transport), self.out, '20261107'))
+        m = json.loads((self.out / 'manifest.json').read_text())
+        self.assertEqual(m['excluded'][0]['id'], ntt(2))
+        transport.fail.clear()
+        self.assertTrue(M.collect(client(transport), self.out, '20261112'))
+        self.assertEqual(M.export(self.out, self.out / 'export'), 13)
+
+    def test_gap_after_full_page(self):
+        rows, transport = self.world(n=23)
+        transport.pages[2] = []
+        self.assertFalse(M.collect(client(transport), self.out, '20261105'))
+        self.assertEqual(json.loads((self.out / 'manifest.json').read_text())['stop_reason'], 'MOFE_LIST_GAP')
+
+    def test_success_clears_failures(self):
+        rows, transport = self.world(n=3, fail=[ntt(2)])
+        for day in ('20261105', '20261106'):
+            self.assertFalse(M.collect(client(transport), self.out, day))
+        transport.fail.clear()
+        self.assertTrue(M.collect(client(transport), self.out, '20261107'))
+        entry = json.loads((self.out / 'manifest.json').read_text())['documents'][1]
+        self.assertFalse(entry.get('failed_on'))
+
     def test_full_walk_then_incremental_stop_and_export(self):
         rows, transport = self.world()
         self.assertTrue(M.collect(client(transport), self.out, '20261105'))

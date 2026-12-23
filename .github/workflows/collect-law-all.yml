@@ -46,6 +46,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I scripts/collection_schedule.py check law
+      - name: Refresh idle resumable RAW checkpoint
+        if: steps.schedule.outputs.run == 'false'
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: auto/official-all
+          key: official-all-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            official-all-v1-
       - name: Restore resumable RAW checkpoint
         if: steps.schedule.outputs.run == 'true'
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -54,6 +63,11 @@ jobs:
           key: official-all-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             official-all-v1-
+      - name: Verify weekly release baseline
+        if: steps.schedule.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/recover_weekly_cache.py law
       - name: Check this week's resumable law manifest before setup
         id: resume
         if: steps.schedule.outputs.run == 'true'

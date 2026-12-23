@@ -560,6 +560,8 @@ class Checkpoint:
                                                 'page': self.cursor, 'display': PAGE_SIZE}, attempts=1)
             stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
             observed, count, entries = list_page(doc, schema, stats, known=set(self.ids), numbers=self.numbers)
+            if observed * 2 < len(self.ids):
+                raise ValueError('EXTRA_CATALOG_TOTAL_MISMATCH')
             self.ids.update(entries)
             self.stats = stats
             self.total = self.catalog_rows
