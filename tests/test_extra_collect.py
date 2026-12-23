@@ -1167,6 +1167,12 @@ class Extra(unittest.TestCase):
         Checkpoint(self.out, 'expc').refresh_catalog(Client(), day)
         return pages, Checkpoint(self.out, 'expc')
 
+    def test_empty_refresh(self):
+        self.run_collect([listing('expc', ['1']), detail('expc', '1'), listing('detc', [])], day=TODAY)
+        with self.assertRaisesRegex(ValueError, 'EXTRA_CATALOG_TOTAL_MISMATCH'):
+            self.scan_pages(TOMORROW, [], 0)
+        self.assertEqual(Checkpoint(self.out, 'expc').pages, 1)
+
     def test_refresh_501_new_ids(self):
         self.run_collect([listing('expc', []), listing('detc', [])], day=TODAY)
         ids = list(map(str, range(1, 502)))
