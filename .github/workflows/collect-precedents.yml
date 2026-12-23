@@ -2,6 +2,10 @@ name: Collect precedent, NTS interpretation and tax-tribunal summaries (law.go.k
 on:
   workflow_dispatch:
     inputs:
+      restart_committee:
+        description: Rebuild the committee inventory if its checkpoint is missing
+        type: boolean
+        default: false
       reconcile_only:
         description: Full catalog comparison only; no detail collection or Release publication
         type: boolean
@@ -27,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     env:
+      RESTART_COMMITTEE: ${{ inputs.restart_committee || false }}
       RECONCILE_ONLY: ${{ inputs.reconcile_only || false }}
     permissions:
       contents: write
@@ -121,6 +126,12 @@ jobs:
           key: committee-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             committee-v1-
+      - name: Check committee release history before starting an empty inventory
+        id: committee_check
+        if: steps.schedule.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/committee_release.py --source auto/committee-collection --check-cache
       - name: Choose law.go.kr egress and check it answers (fails fast when blocked)
         if: steps.schedule.outputs.run == 'true'
         id: egress
@@ -137,6 +148,7 @@ jobs:
         timeout-minutes: 320
         env:
           COLLECT_KST_DAY: ${{ steps.schedule.outputs.day }}
+          COMMITTEE_BLOCKED: ${{ steps.committee_check.outputs.blocked }}
           WEEKLY_RECONCILE: 'true'
           PRECEDENT_DAILY_CALLS_GITHUB_LEDGER_TOKEN: ${{ github.token }}
           LAW_OC: ${{ secrets.LAW_OC }}
@@ -179,8 +191,17 @@ jobs:
         run: |
           date=$(python3 -c "import json;print(json.load(open('auto/precedent-collection/manifest.json'))['date'])")
           if [ "$COMPLETE" = "true" ]; then
-            publish=$(python3 -c "import json,sys;sys.path.insert(0,'scripts');from collect_precedents import should_publish;print(should_publish(json.load(open('auto/precedent-collection/manifest.json'))))")
-            if [ "$publish" = "False" ]; then
+            if ! publish=$(python3 -c "import json,sys;sys.path.insert(0,'scripts');from fulltext_release import summary_decision;print(summary_decision(json.load(open('auto/precedent-collection/manifest.json'))))"); then
+              echo "::error::SUMMARY_PUBLICATION_SKIPPED"
+              echo "요지 게시 보류 · 지문 조회 실패" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            if [ "$publish" = "defer" ]; then
+              echo "deferred=true" >> "$GITHUB_OUTPUT"
+              echo "요지 변경분은 다음 날짜에 게시" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$publish" = "skip" ]; then
               echo "::notice::INCREMENTAL_NO_NEW"
               exit 0
             fi
@@ -202,7 +223,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "src=$src" >> "$GITHUB_OUTPUT"
           echo "title=$title" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+          python3 -c "import sys;sys.path.insert(0,'scripts');from publish_precedents import public_release;print('exists='+str(public_release(sys.argv[1])).lower())" "$tag" >> "$GITHUB_OUTPUT"
       - name: Export the finished catalogs (only when they are not published yet)
         id: export
         if: steps.schedule.outputs.run == 'true' && steps.tag.outputs.tag != '' && steps.tag.outputs.exists == 'false' && steps.collect.outputs.complete != 'true'
@@ -247,7 +268,7 @@ jobs:
           PY
       - name: Scan committee cache
         id: committee_scan
-        if: steps.schedule.outputs.run == 'true' && always() && steps.collect.outputs.committee_outcome != '' && steps.collect.outputs.committee_outcome != 'SKIPPED'
+        if: steps.schedule.outputs.run == 'true' && always() && steps.collect.outputs.committee_outcome != '' && steps.collect.outputs.committee_outcome != 'SKIPPED' && steps.committee_check.outputs.blocked != 'true'
         env:
           LAW_OC: ${{ secrets.LAW_OC }}
         run: python -I scripts/secret_scan.py auto/committee-collection
@@ -345,7 +366,8 @@ jobs:
           SUMMARY_SAVED_KEY: ${{ steps.summary_save.outcome == 'success' && format('precedent-summary-v2-{0}-{1}', github.run_id, github.run_attempt) || '' }}
           FULLTEXT_SAVED_KEY: ${{ steps.fulltext_save.outcome == 'success' && format('fulltext-v2-{0}-{1}', github.run_id, github.run_attempt) || '' }}
           SUMMARY_OUTCOME: ${{ steps.collect.outputs.outcome }}
-          SUMMARY_PUBLISHED: ${{ steps.tag.outcome == 'success' && (steps.tag.outputs.tag == '' || steps.tag.outputs.exists == 'true' || steps.summary_publish.outcome == 'success') }}
+          SUMMARY_PUBLISHED: ${{ steps.resume.outputs.summary != '' || steps.tag.outcome == 'success' && steps.tag.outputs.deferred != 'true' && (steps.tag.outputs.tag == '' || steps.tag.outputs.exists == 'true' || steps.summary_publish.outcome == 'success') }}
+          COMMITTEE_BLOCKED: ${{ steps.committee_check.outputs.blocked }}
           COMMITTEE_PUBLISHED: ${{ steps.committee_publish.outcome == 'success' && (steps.committee_publish.outputs.needed == 'false' || steps.committee_upload.outcome == 'success') }}
           FULLTEXT_OUTCOME: ${{ steps.collect.outputs.fulltext_outcome }}
           FULLTEXT_FINAL: ${{ steps.ft_finalize.outputs.state }}
@@ -362,3 +384,11 @@ jobs:
         with:
           path: auto/schedule-state.json
           key: schedule-v1-prec-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Report missing or stale committee inventory after all saves
+        if: always() && steps.schedule.outputs.run == 'true'
+        env:
+          BLOCKED: ${{ steps.committee_check.outputs.blocked }}
+          DAY: ${{ steps.schedule.outputs.day }}
+        run: |
+          if [ "$BLOCKED" = "true" ]; then echo "::error::COMMITTEE_CACHE_MISSING"; exit 1; fi
+          python3 -c "import sys,os;sys.path.insert(0,'scripts');from collection_schedule import committee_stale,Path,date;sys.exit('COMMITTEE_CATALOG_STALE' if committee_stale(Path('auto/committee-collection/manifest.json'),date.fromisoformat(os.environ['DAY'])) else 0)"

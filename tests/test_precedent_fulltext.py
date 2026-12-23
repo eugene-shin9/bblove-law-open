@@ -91,6 +91,21 @@ class FulltextTests(unittest.TestCase):
         state=collect_fulltext(lambda seconds:FullClient(count=count),summary,out,deadline,day,clock=clock)
         return state,calls,out,root/'fulltext-delta/fulltext-delta'
 
+    def test_late_detail_enters_fulltext(self):
+        class Missing(FakeClient):
+            def get(self, endpoint, params, **kw):
+                if endpoint == 'lawService.do':
+                    return {'Law': '없습니다'}, b''
+                return super().get(endpoint, params, **kw)
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            out = root / 'summary'
+            collect(Missing(), out, DATE)
+            collect(FakeClient(), out, '20261016', incremental=True)
+            m = json.loads((out / 'manifest.json').read_text())
+            self.assertTrue(m['reconciliation']['changed'])
+            self.assertEqual(self.run_collection(root, count=1, day='20261016')[1], ['1'])
+
     def test_exhausted_retry_failure_and_success_survive_packaging(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

@@ -40,7 +40,8 @@ class WorkflowStructureTests(unittest.TestCase):
         from workflow_contract import job, steps, step_by_id, strings, inputs_refs
         wf = load_workflow(ROOT / '.github/workflows/collect-precedents.yml')
         self.assertEqual(set(wf['on']), {'workflow_dispatch', 'schedule'})
-        self.assertEqual(inputs_refs(wf), [(('jobs', 'collect', 'env', 'RECONCILE_ONLY'), 'reconcile_only')])
+        self.assertEqual(inputs_refs(wf), [(('jobs', 'collect', 'env', 'RESTART_COMMITTEE'), 'restart_committee'),
+                                          (('jobs', 'collect', 'env', 'RECONCILE_ONLY'), 'reconcile_only')])
         assert_inputs_only_job_env(wf)
         self.assertEqual(wf['on']['workflow_dispatch']['inputs']['reconcile_only']['default'], False)
         j = job(wf, 'collect')

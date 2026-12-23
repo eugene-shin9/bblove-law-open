@@ -162,6 +162,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn('always()', steps['schedule_receipt']['if'])
         self.assertIn('always()', steps['receipt_scan']['if'])
         self.assertNotIn('continue-on-error', steps['committee_package'])
+        self.assertIn('steps.resume.outputs.summary', steps['schedule_receipt']['env']['SUMMARY_PUBLISHED'])
         self.assertIn('steps.committee_upload.outcome', steps['schedule_receipt']['env']['COMMITTEE_PUBLISHED'])
         with tempfile.TemporaryDirectory() as directory:
             receipt = Path(directory) / 'receipt'

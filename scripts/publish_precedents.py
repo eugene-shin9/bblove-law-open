@@ -8,6 +8,25 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def public_release(tag, execute=subprocess.run, cleanup=False):
+    path = 'repos/{owner}/{repo}/releases'
+    response = execute(['gh', 'api', '--paginate', '--slurp', path + '?per_page=100'],
+                       check=True, capture_output=True)
+    matches = [r for page in json.loads(response.stdout) for r in page if r['tag_name'] == tag]
+    if any(not r['draft'] for r in matches):
+        return True
+    if cleanup:
+        for row in matches:
+            if row['draft'] is not True or type(row['id']) is not int:
+                raise ValueError('INVALID_DRAFT')
+            execute(['gh', 'api', '--method', 'DELETE', path + '/' + str(row['id'])],
+                    check=True, capture_output=True)
+    return False
+
 
 
 def publish(directory, tag, title, commit, execute=subprocess.run):
@@ -23,6 +42,9 @@ def publish(directory, tag, title, commit, execute=subprocess.run):
     files = sorted(str(p) for p in directory.iterdir() if p.is_file())
     if not (directory / 'SHA256SUMS').is_file():
         raise ValueError('RELEASE_SUMS_MISSING')
+    if public_release(tag, execute, cleanup=True):
+        # A matching name does not certify the payload that was just built.
+        raise ValueError('PUBLIC_TAG_ALREADY_EXISTS')
     notes = 'law.go.kr DRF; ' + kind + '; verify release-info.json, SHA256SUMS and build provenance. Third-party materials: links only.'
     for args in [
         ['gh', 'release', 'create', tag, '--draft', '--target', commit, '--latest=false', '--title', title, '--notes', notes],

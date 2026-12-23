@@ -138,6 +138,22 @@ def precedent_progress(day):
     return progress
 
 
+def committee_stale(path, day):
+    if not path.is_file():
+        return False
+    m = strict_json(path.read_bytes())
+    docs = m['documents']
+    if not m.get('incremental') and (not m['catalogs'].get('decc', {}).get('complete')
+                                     or any(d['status'] == 'PENDING' for d in docs)):
+        received = sum(d['status'] == 'SUCCESS' for d in docs)
+        total = m['catalogs'].get('decc', {}).get('total', '?')
+        if summary := os.getenv('GITHUB_STEP_SUMMARY'):
+            with open(summary, 'a') as stream:
+                print(f'재결례 처음부터 다시 받는 중 · {received} / {total}', file=stream)
+        return False
+    return (day - date.fromisoformat(m['last_catalog_date'])).days > 8
+
+
 def precedent_receipt(day):
     progress = precedent_progress(day)
     if os.environ.get('SUMMARY_OUTCOME') in DONE and os.environ.get('SUMMARY_PUBLISHED') == 'true':
@@ -152,7 +168,9 @@ def precedent_receipt(day):
         return None
     progress['progress_on'] = day.isoformat()
     if (progress.get('summary_cache_key') and progress.get('fulltext_cache_key')
-            and os.environ.get('COMMITTEE_PUBLISHED') == 'true'):
+            and os.environ.get('COMMITTEE_PUBLISHED') == 'true'
+            and os.environ.get('SUMMARY_PUBLISHED') != 'false'
+            and os.environ.get('COMMITTEE_BLOCKED') != 'true'):
         progress['complete_on'] = day.isoformat()
     return progress
 

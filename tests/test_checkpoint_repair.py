@@ -139,6 +139,26 @@ class Repair(unittest.TestCase):
         self.assertEqual(checkpoint.read_bytes(), before)
         self.assertFalse(self.checked)
 
+    def test_missing_summary_and_deferred_publication(self):
+        prec.collect(FakeClient(), self.summary, DATE)
+        package(self.summary, self.assets / ('prec-' + DATE), 'precedent-summary-raw')
+        dest = self.root / 'empty' / 'new'
+        self.assertEqual(ft.recover_summary(dest, self.execute), 'RELEASE')
+        m = json.loads((dest / 'manifest.json').read_bytes())
+        m['documents'][0]['sha256'] = 'changed'
+        self.assertEqual(ft.summary_decision(m, self.execute), 'defer')
+        m.update(date='20261016', incremental={'complete': True, 'new_documents': 0})
+        self.assertEqual(ft.summary_decision(m, self.execute), 'publish')
+
+    def test_fallback_cannot_drop_verified_ids(self):
+        prec.collect(FakeClient(), self.summary, DATE)
+        package(self.summary, self.assets / ('prec-' + DATE), 'precedent-summary-raw')
+        prec.collect(FakeClient(count=2), self.summary, '20261016', incremental=True)
+        package(self.summary, self.assets / 'prec-20261016', 'precedent-summary-raw')
+        self.corrupt = 'prec-20261016', 'precedent-collection.tar.gz.part-00'
+        with self.assertRaisesRegex(ValueError, 'SUMMARY_RECOVERY_FAILED'):
+            ft.recover_summary(self.root / 'missing', self.execute)
+
     def test_summary_corruption_requires_release(self):
         prec.collect(FakeClient(), self.summary, DATE)
         package(self.summary, self.assets / ('prec-' + DATE), 'precedent-summary-raw')

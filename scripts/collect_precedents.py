@@ -106,6 +106,9 @@ def run(out, scope, total_seconds, client_factory, clock=time.monotonic, collect
                    **({'targets': targets} if targets is not None else {}))
         if attempt.exists():
             reason = json.loads(attempt.read_text(encoding='utf-8')).get('reason')
+            if reason == 'CATALOG_TOTAL_DROPPED':
+                reset_catalog(out, targets or TARGET_ORDER)
+                return 'FAILED'
             if reason in RESETTABLE and resets < MAX_RESETS and reset_catalog(out, targets or TARGET_ORDER):
                 resets += 1
                 print(f'CATALOG_RESET {reason} ({resets}/{MAX_RESETS})')
@@ -199,6 +202,10 @@ def summary(out):
     if not path.exists():
         return {}
     m = json.loads(path.read_text(encoding='utf-8'))
+    listings = sum(d.get('kind') == 'listing' and d.get('status') == 'SUCCESS' for d in m['documents'])
+    if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(dest, 'a') as stream:
+            print(f'목록 줄만 저장한 문서 {listings}건', file=stream)
     counts, failures = {}, {}
     for d in m.get('documents', []):
         key = f"{d.get('target')}:{d.get('status')}"
@@ -279,7 +286,9 @@ def should_publish(manifest):
 def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, min_days=1):
     state, new, ready = 'SKIPPED', 0, False
     try:
-        if summary_state in ('COMPLETE', 'PASS_DONE'):
+        if os.getenv('COMMITTEE_BLOCKED') == 'true':
+            state = 'COMMITTEE_CACHE_MISSING'
+        elif summary_state in ('COMPLETE', 'PASS_DONE'):
             state = run(out, 'all', max(0, deadline-clock()), factory, clock=clock,
                         min_days=min_days, targets=('decc',))
             path = Path(out) / 'manifest.json'
@@ -297,7 +306,11 @@ def run_committee(summary_state, out, deadline, factory, clock=time.monotonic, m
         raise
     except Exception:
         state = 'FAILED'
+    if state == 'FAILED':
         print('::warning::COMMITTEE_COLLECTION_FAILED')
+        if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+            with open(dest, 'a') as stream:
+                print('재결례 수집 실패 COMMITTEE_COLLECTION_FAILED', file=stream)
     target = os.environ.get('GITHUB_OUTPUT')
     if target:
         with open(target, 'a') as fh:
