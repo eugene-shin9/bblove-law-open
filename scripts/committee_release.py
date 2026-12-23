@@ -46,13 +46,30 @@ def needs_publication(dest, previous):
     return sha256(Path(dest)/'committee-manifest.json') != previous
 
 
+def cache_missing(source, restart, execute=gh):
+    if (source / 'manifest.json').exists() or restart:
+        return False
+    from fulltext_release import releases
+    return bool(releases(execute, r'decc-[0-9]{8}'))
+
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--source',type=Path)
     p.add_argument('--dest',type=Path,default=Path('release-decc'))
     p.add_argument('--verify',action='store_true')
     p.add_argument('--decide',action='store_true')
+    p.add_argument('--check-cache', action='store_true')
     a=p.parse_args()
+    if a.check_cache:
+        blocked = cache_missing(a.source, os.getenv('RESTART_COMMITTEE') == 'true')
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+            print(f'blocked={str(blocked).lower()}', file=stream)
+        if blocked:
+            print('::warning::COMMITTEE_CACHE_MISSING')
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
+                print('COMMITTEE_CACHE_MISSING', file=stream)
+        return 0
     try:
         if a.verify: verify(a.dest)
         elif a.decide:

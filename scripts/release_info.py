@@ -26,8 +26,14 @@ def build(release_dir, manifest_path, kind):
     files = {p.name: {'sha256': sha256(p), 'bytes': p.stat().st_size}
              for p in sorted(release_dir.iterdir())
              if p.is_file() and p.name not in {'release-info.json', 'SHA256SUMS'}}
+    extra = {}
+    if kind == 'precedent-summary-raw':
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+        from bblove_precedent_collect import documents_sha256
+        extra['documents_sha256'] = documents_sha256(manifest['documents'])
     return {
-        'format_version': FORMAT_VERSION,
+        **extra,        'format_version': FORMAT_VERSION,
         'kind': kind,
         'source': 'law.go.kr DRF (법제처 국가법령정보 공동활용)',
         'collected_date': manifest.get('date'),

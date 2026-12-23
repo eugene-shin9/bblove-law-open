@@ -16,6 +16,7 @@ discarded judgment. Existing Client, atomic save, strict JSON and date gates are
 shared with the current-law collector.
 """
 import argparse
+import hashlib
 from datetime import datetime
 import json
 import os
@@ -61,7 +62,7 @@ ROW_KEYS = {'decc': ('decc',), 'prec': ('prec',), 'ntsCgmExpc': ('cgmExpc', 'exp
 ID_KEYS = {'decc': ('행정심판재결례일련번호', '행정심판례일련번호'), 'prec': ('판례일련번호', '판례정보일련번호'),
            'ntsCgmExpc': ('법령해석일련번호', '법령해석례일련번호', '일련번호'),
            'ttSpecialDecc': ('특별행정심판재결례일련번호',)}
-ERROR_CODES = frozenset(('RECONCILE_REQUIRES_FINISHED_BASE', 'CATALOG_ROOT_INVALID', 'CATALOG_COUNT_CHANGED', 'CATALOG_ROW_INVALID',
+ERROR_CODES = frozenset(('RECONCILE_REQUIRES_FINISHED_BASE', 'CATALOG_ROOT_INVALID', 'CATALOG_TOTAL_DROPPED', 'CATALOG_COUNT_CHANGED', 'CATALOG_ROW_INVALID',
     'CATALOG_DUPLICATE_ID', 'CATALOG_INCOMPLETE', 'ID_INVALID', 'DATE_FORMAT_INVALID',
     'TITLE_MISSING', 'CASE_OR_COURT_INVALID', 'INTERPRETATION_NUMBER_MISSING',
     'LIST_DETAIL_MISMATCH', 'SUMMARY_EMPTY', 'SUMMARY_OBJECT_MISSING', 'NONSCALAR_SUMMARY_FIELD',
@@ -568,6 +569,14 @@ def release_documents(documents):
             for entry in documents]
 
 
+def documents_sha256(documents):
+    h = hashlib.sha256()
+    for entry in sorted(release_documents(documents), key=lambda e: (e['target'], e['id'])):
+        fields = [entry.get(k) for k in ('target', 'id', 'kind', 'status', 'sha256', 'row')]
+        h.update(json.dumps(fields, sort_keys=True, separators=(',', ':')).encode())
+    return h.hexdigest()
+
+
 def save_manifest(path, value):
     """Compact atomic write: the manifest holds every listed row (hundreds of MB)."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -639,6 +648,8 @@ def store_entry(client, out, entry, date, check_budget=lambda: None):
             if not listed(entry['row'], target)['title']:
                 raise ValueError('DETAIL_NOT_FOUND')
             entry['kind'] = 'listing'
+            entry.setdefault('listing_since', date)
+            entry['listing_checked'] = date
             raw = listing_bytes(entry['row'])
         else:
             raw = summary_bytes(raw, target)
@@ -736,13 +747,27 @@ def finish_reconciliation(out, manifest, date, targets):
     manifest['completeness'] = 'reconciled:' + date
 
 
+def listing_due(entry, date):
+    if (entry.get('status') != 'SUCCESS' or entry.get('kind') != 'listing'
+            or default_kind(entry['row'], entry['target']) != 'detail'):
+        return False
+    if 'listing_since' not in entry:
+        return True
+    start = datetime.strptime(entry['listing_since'], '%Y%m%d')
+    checked = datetime.strptime(entry['listing_checked'], '%Y%m%d')
+    age = (datetime.strptime(date, '%Y%m%d') - start).days
+    return any((checked - start).days < offset <= age for offset in (1, 3, 7, 14, 30))
+
+
 def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit):
     """A durable daily cap; a failed replacement leaves the previous verified summary intact."""
     ledger = manifest.setdefault('refresh_budget', {'date': date, 'attempts': 0})
     if ledger['date'] != date:
         ledger.update(date=date, attempts=0)
     for entry in manifest['documents']:
-        if 'refresh_row' not in entry or entry.get('refresh_attempt_date') == date:
+        if entry.get('refresh_attempt_date') == date:
+            continue
+        if 'refresh_row' not in entry and not listing_due(entry, date):
             continue
         if ledger['attempts'] >= limit:
             break
@@ -750,13 +775,16 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
         ledger['attempts'] += 1
         entry['refresh_attempt_date'] = date
         checkpoint(force=True)  # Reserve before the request, including failed/interrupted requests.
-        candidate = dict(entry, row=entry['refresh_row'], kind=default_kind(entry['refresh_row'], entry['target']))
+        row = entry.get('refresh_row', entry['row'])
+        candidate = dict(entry, row=row, kind=default_kind(row, entry['target']))
         calls_before = client.calls
         try:
             if candidate['kind'] == 'skipped':
                 raise ValueError('REFRESH_SOURCE_UNSUPPORTED')
             with tempfile.TemporaryDirectory() as stage:
                 raw = store_entry(client, Path(stage), candidate, date, check_budget)
+                if entry['kind'] == 'detail' and candidate['kind'] == 'listing':
+                    raise ValueError('DETAIL_NOT_FOUND')
                 validated(candidate['row'], strict_json(raw), candidate['target'], candidate['kind'])
             old_hash = entry.get('sha256')
             old_path = entry.get('path')
@@ -764,6 +792,11 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
             path = f"summaries/{entry['target']}/{entry['id']}-r{new_hash}.json"
             put_bytes(out, path, raw)
             entry.update(row=candidate['row'], kind=candidate['kind'], path=path, sha256=new_hash, status='SUCCESS')
+            for key in ('listing_since', 'listing_checked'):
+                if candidate['kind'] == 'listing' and key in candidate:
+                    entry[key] = candidate[key]
+                else:
+                    entry.pop(key, None)
             for k in ('refresh_row', 'refresh_error', 'reason'):
                 entry.pop(k, None)
             if new_hash != old_hash:
@@ -974,6 +1007,7 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
             reason = stop() if stop else None
             if reason:
                 raise CollectionPaused(reason)
+        read_catalog = False
         # A partial public export lists its catalogs in partial_targets; the rest are never paged here.
         for target in tuple([t for t in (manifest.get('partial_targets') or targets) if t in targets]):
             state = manifest['catalogs'].setdefault(target, {'next_page': 1, 'complete': False})
@@ -1007,7 +1041,10 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                 if len(roots) != 1:
                     raise ValueError('CATALOG_ROOT_INVALID')
                 root = roots[0]
+                read_catalog = True
                 total = int(text(root, 'totalCnt'))
+                if known and total * 2 < len(known):
+                    raise ValueError('CATALOG_TOTAL_DROPPED')
                 if total < 0 or state.get('total', total) != total:
                     raise ValueError('CATALOG_COUNT_CHANGED')
                 raw_rows = catalog_rows(root, target)
@@ -1078,7 +1115,7 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                             overlap_done = False
                 state['complete'] |= overlap_done
                 checkpoint_now(force=state['complete'])
-        if active_inc or 'last_catalog_date' not in manifest:
+        if (active_inc and read_catalog) or 'last_catalog_date' not in manifest:
             manifest['last_catalog_date'] = date
         if active_inc and inc.get('full_scan') and not inc.get('reconciled'):
             finish_reconciliation(out, manifest, date, targets)

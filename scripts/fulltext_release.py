@@ -101,12 +101,31 @@ def unpack(execute, folder, tag, info, root):
     return folder / root
 
 
+def summary_decision(manifest, execute=gh):
+    from bblove_precedent_collect import documents_sha256
+    from collect_precedents import should_publish
+    tags = releases(execute, r'prec-[0-9]{8}')
+    today = 'prec-' + manifest['date']
+    tag = today if today in tags else next(iter(tags), None)
+    if tag:
+        with tempfile.TemporaryDirectory() as tmp:
+            info = strict_json(asset(execute, Path(tmp), tag, 'release-info.json').read_bytes())
+        if info['kind'] != 'precedent-summary-raw' or info['collected_date'] != tag[5:]:
+            raise ValueError('SUMMARY_RELEASE_INVALID')
+        if 'documents_sha256' in info:
+            if not re.fullmatch('[0-9a-f]{64}', info['documents_sha256']):
+                raise ValueError('INVALID_FINGERPRINT')
+            if info['documents_sha256'] != documents_sha256(manifest['documents']):
+                return 'defer' if tag == today else 'publish'
+    return 'publish' if should_publish(manifest) else 'skip'
+
+
 def recover_summary(out, execute=gh):
     from bblove_precedent_collect import discard_unrecorded, verify_cache
     out = Path(out)
     path = out / 'manifest.json'
-    if not path.exists() and not any((out / name).exists() for name in ('summaries', 'pages')):
-        return 'EMPTY'
+    empty = not path.exists() and not any((out / name).exists() for name in ('summaries', 'pages'))
+    out.parent.mkdir(parents=True, exist_ok=True)
     try:
         manifest = strict_json(path.read_bytes())
         # Only the local checkpoint can contain interrupted writes.
@@ -116,7 +135,11 @@ def recover_summary(out, execute=gh):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         pass
     # A summary release is a self-contained snapshot. Never replace the local call ledger.
-    for tag in releases(execute, r'prec-\d{8}'):
+    tags = releases(execute, r'prec-\d{8}')
+    if not tags and empty:
+        return 'EMPTY'
+    required = set()
+    for tag in tags:
         with tempfile.TemporaryDirectory(dir=out.parent) as temp:
             folder = Path(temp)
             try:
@@ -124,6 +147,10 @@ def recover_summary(out, execute=gh):
                 if info['kind'] != 'precedent-summary-raw' or info['collected_date'] != tag[5:]:
                     raise ValueError('SUMMARY_RELEASE_INVALID')
                 raw = asset(execute, folder, tag, 'precedent-manifest.json', info).read_bytes()
+                inventory = {(d['target'], d['id']) for d in strict_json(raw)['documents']}
+                if not required.issubset(inventory):
+                    raise ValueError('SUMMARY_INVENTORY_REGRESSION')
+                required = inventory
                 source = unpack(execute, folder, tag, info, 'precedent-collection')
                 if raw != (source / 'manifest.json').read_bytes() or any(source.glob('daily-calls*')):
                     raise ValueError('SUMMARY_RELEASE_INVALID')
@@ -131,10 +158,15 @@ def recover_summary(out, execute=gh):
             except (OSError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError):
                 continue
             bad = folder / 'quarantine'
-            out.rename(bad)
+            if out.exists():
+                out.rename(bad)
             for ledger in bad.glob('daily-calls*'):
                 ledger.rename(source / ledger.name)
             source.rename(out)
+            print(f'::warning::요지 복원 {tag}')
+            if summary := os.getenv('GITHUB_STEP_SUMMARY'):
+                with open(summary, 'a') as stream:
+                    print(f'요지 복원 {tag}', file=stream)
             return 'RELEASE'
     raise ValueError('SUMMARY_RECOVERY_FAILED')
 

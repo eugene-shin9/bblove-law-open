@@ -22,7 +22,7 @@ class FulltextReleaseTests(unittest.TestCase):
             self.assertEqual((info['format_version'],info['delta'],info['sequence']),(2,True,1))
             self.assertTrue(all(p.stat().st_size<=100 for p in dest.glob('*.part-*')))
             self.assertTrue((dest/'fulltext-manifest.json').exists());self.assertTrue((dest/'SHA256SUMS').exists())
-            calls=[];publish(dest,tag,'synthetic','abc',execute=lambda args,**kw:calls.append(args))
+            calls=[];publish(dest,tag,'synthetic','abc',execute=lambda args,**kw: __import__('subprocess').CompletedProcess(args, 0, b'[[]]') if args[1]=='api' else calls.append(args))
             self.assertEqual([c[2] for c in calls],['create','upload','edit'])
             self.assertNotEqual(tag,release_tag(KIND,m['date'],run_id='9',run_attempt='2'))
             self.assertEqual(published_targets([dict(tagName=tag,isDraft=False)]),set())
