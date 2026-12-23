@@ -35,6 +35,7 @@ DETAIL_URL = BASE + 'TaxLawIntrPrtCaseView.do?bbsId=' + BBS_ID + '&searchNttId1=
 SECTIONS = ('질문요지', '사실관계', '회신', '관계법령')
 ID_PATTERN = re.compile(r'MOSF_[0-9]{15}')
 DOC_PATTERN = re.compile(r'[가-힣]+과-[0-9]{1,8}')
+REASON_PATTERN = re.compile(r'[A-Z][A-Z0-9_]*')
 MAX_PAGES = 300
 MAX_BYTES = 4 * 1024 * 1024
 USER_AGENT = 'BBLOVE-law-open/1.0 (+https://github.com/eugene-shin9/bblove-law-open)'
@@ -248,7 +249,8 @@ def collect(client, out, date, full=False, stop=None):
 
 
 def export(out, dest):
-    """One JSON file of every SUCCESS document; verifies each cached file against its manifest hash."""
+    """One JSON file of every SUCCESS document; verifies each cached file against its manifest hash.
+    The public manifest names every excluded document by id, reason and failed days only."""
     out = Path(out)
     manifest = strict_json((out / 'manifest.json').read_bytes())
     if manifest.get('schema') != SCHEMA or manifest.get('status') != 'COMPLETE':
@@ -265,11 +267,14 @@ def export(out, dest):
                           sec=detail['sec'], url=DETAIL_URL.format(id=detail['id'])))
     payload = dict(source=manifest['source'], policy=POLICY, collected_at=manifest['finished_at'],
                    collection_date=manifest['date'], count=len(items), items=items)
+    # A decode error quotes response bytes, so only fixed reason codes are published.
+    excluded = [dict(id=e['id'], reason=e['reason'] if REASON_PATTERN.fullmatch(e['reason']) else 'MOFE_DETAIL_FAILED',
+                     failed_on=e['failed_on']) for e in sorted(manifest.get('excluded', []), key=lambda e: e['id'])]
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'mofe-export.json').write_text(json.dumps(payload, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
     (dest / 'mofe-manifest.json').write_text(json.dumps(
-        {k: v for k, v in manifest.items() if k not in ('documents', 'excluded')} | {'documents': len(manifest['documents'])},
+        manifest | {'documents': len(manifest['documents']), 'excluded': excluded},
         ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     return len(items)
 

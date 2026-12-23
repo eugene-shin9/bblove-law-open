@@ -115,6 +115,46 @@ class CollectTests(unittest.TestCase):
         self.assertTrue(M.collect(client(transport), self.out, '20261112'))
         self.assertEqual(M.export(self.out, self.out / 'export'), 13)
 
+    def exclude(self, transport):
+        for day in ('20261105', '20261106', '20261107'):
+            complete = M.collect(client(transport), self.out, day)
+        self.assertTrue(complete)
+        return self.exported()
+
+    def exported(self):
+        dest = Path(self.temp.name) / 'release'
+        M.export(self.out, dest)
+        return [json.loads((dest / name).read_text(encoding='utf-8')) for name in ('mofe-manifest.json', 'mofe-export.json')]
+
+    def test_public_manifest_lists_excluded_documents(self):
+        rows, transport = self.world(n=3, fail=[ntt(3), ntt(2)])  # listed newest first, published in id order
+        public, payload = self.exclude(transport)
+        days = ['20261105', '20261106', '20261107']
+        self.assertEqual(public['excluded'], [dict(id=ntt(i), reason='MOFE_REQUEST_FAILED', failed_on=days) for i in (2, 3)])
+        self.assertEqual((public['status'], public['documents']), ('COMPLETE', 1))
+        self.assertEqual([i['id'] for i in payload['items']], [ntt(1)])
+        cached = json.loads((self.out / 'manifest.json').read_text(encoding='utf-8'))['excluded']
+        self.assertEqual([e['row'] for e in cached], rows[:2])  # the checkpoint keeps the list rows for retries
+
+    def test_public_reason_never_carries_response_bytes(self):
+        rows, transport = self.world(n=3)
+        transport.details[ntt(2)] = detail_html(rows[1]).decode('utf-8').encode('euc-kr')
+        public, _ = self.exclude(transport)
+        self.assertEqual([(e['id'], e['reason']) for e in public['excluded']], [(ntt(2), 'MOFE_DETAIL_FAILED')])
+        cached = json.loads((self.out / 'manifest.json').read_text(encoding='utf-8'))['excluded']
+        self.assertIn("can't decode byte", cached[0]['reason'])
+
+    def test_public_manifest_without_exclusions_has_an_empty_list(self):
+        rows, transport = self.world(n=3)
+        self.assertTrue(M.collect(client(transport), self.out, '20261105'))
+        self.assertEqual(self.exported()[0]['excluded'], [])
+        # A checkpoint completed before exclusions existed has no such key.
+        path = self.out / 'manifest.json'
+        manifest = json.loads(path.read_text(encoding='utf-8'))
+        del manifest['excluded']
+        path.write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+        self.assertEqual(self.exported()[0]['excluded'], [])
+
     def test_gap_after_full_page(self):
         rows, transport = self.world(n=23)
         transport.pages[2] = []
