@@ -197,14 +197,29 @@ def transient_failures(manifest):
     return counts
 
 
+def refresh_counts(manifest):
+    report = manifest.get('reconciliation', {})
+    day = manifest.get('date')
+
+    def count(key):
+        item = report.get(key, {})
+        return item.get('count', 0) if item.get('date') == day else 0
+
+    requested = sum(change.get('date') == day for change in report.get('changed', []))
+    return requested, count('row_only'), count('skipped_updated') + count('unsupported')
+
+
 def summary(out):
     path = Path(out) / 'manifest.json'
     if not path.exists():
         return {}
     m = json.loads(path.read_text(encoding='utf-8'))
     listings = sum(d.get('kind') == 'listing' and d.get('status') == 'SUCCESS' for d in m['documents'])
+    pending = sum('refresh_row' in d for d in m['documents'])
     if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+        requested, rows, skipped = refresh_counts(m)
         with open(dest, 'a') as stream:
+            print(f'요청 갱신 {requested}건 · 목록 줄 변경 {rows}건 · 미수집 출처 {skipped}건 · 갱신 대기 {pending}건', file=stream)
             print(f'목록 줄만 저장한 문서 {listings}건', file=stream)
     counts, failures = {}, {}
     for d in m.get('documents', []):
@@ -220,7 +235,7 @@ def summary(out):
             **({'incremental': m['incremental']} if m.get('incremental') else {}),
             'completeness': m.get('completeness', 'incremental'),
             'reconciliation': m.get('reconciliation'),
-            'refresh_pending': sum('refresh_row' in d for d in m['documents']),
+            'refresh_pending': pending,
             'counts': counts, 'failure_reasons': failures, 'transient_failures': transient_failures(m)}
 
 
@@ -278,7 +293,7 @@ def should_publish(manifest):
     inc = manifest.get('incremental')
     migrated = (manifest.get('summary_empty_migrated', 0) > 0
                 and manifest.get('summary_empty_completed_date') == manifest.get('date'))
-    refreshed = any(x.get('date') == manifest.get('date') for x in manifest.get('reconciliation', {}).get('changed', []))
+    refreshed = any(refresh_counts(manifest))
     reconciled = manifest.get('reconciliation', {}).get('date') == manifest.get('date')
     return not inc or (inc.get('complete', False) and inc.get('recovery', {}).get('complete', True) and (inc['new_documents'] > 0 or refreshed or reconciled or migrated or inc.get('recovery', {}).get('successes', 0) > 0))
 
@@ -498,9 +513,6 @@ def main():
         return 1
     if reconcile:
         report = summary(args.out)
-        if os.environ.get('GITHUB_STEP_SUMMARY'):
-            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as fh:
-                fh.write('\n### Catalog reconciliation\n```json\n' + json.dumps(report.get('reconciliation'), ensure_ascii=False) + '\n```\n')
         print(json.dumps({'outcome': state, **report}, ensure_ascii=False))
         return 1 if state == 'FAILED' else 0
     print(json.dumps({'outcome': state, **summary(args.out)}, ensure_ascii=False))
