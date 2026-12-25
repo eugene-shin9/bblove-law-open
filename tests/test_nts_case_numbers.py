@@ -56,6 +56,29 @@ def nts_row(number, sid='900'):
 
 
 class NtsCaseNumberTests(unittest.TestCase):
+    def test_populated_list_court(self):
+        for number, court, expected in (
+            ('대법원-2025-두-34741 (2026.01.29)', '대법원', ('대법원', '2025두34741')),
+            ('수원지방법원성남지원-2023-가합-402000 사해행위취소', '수원지방법원', ('수원지방법원성남지원', '2023가합402000')),
+            ('수원지방법원-성남지원-2024-가단-224835', '수원지방법원', ('수원지방법원성남지원', '2024가단224835')),
+            ('2023구합51526', '서울행정법원', ('서울행정법원', '2023구합51526')),
+            ('2023가단55387', '대전지방법원 서산지원', ('대전지방법원서산지원', '2023가단55387')),
+            ('2023-구합-3-', '대전지방법원', None),
+            ('제주부-2007-나-1205', '제주부', None),
+        ):
+            for supplied in ('', court):
+                with self.subTest(number=number, court=supplied):
+                    row = dict(nts_row(number), 법원명=supplied)
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError, 'CASE_OR_COURT_INVALID'):
+                            listed(row, 'prec')
+                    else:
+                        result = listed(row, 'prec')
+                        want = ('법원 미기재', number) if not supplied and number[0].isdigit() else expected
+                        self.assertEqual((result['court'], result['case_no']), want)
+        result = listed(PREC, 'prec')
+        self.assertEqual((result['court'], result['case_no']), ('대법원', '2099두1'))
+
     def test_observed_spellings(self):
         for raw, expected in CASES.items():
             with self.subTest(raw=raw):

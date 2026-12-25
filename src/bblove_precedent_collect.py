@@ -325,14 +325,19 @@ def listed(row, target):
         prefixed = COURT_CASE.fullmatch(number)
         if prefixed:
             court, case_no = prefixed['court'], prefixed['year'] + prefixed['code'] + prefixed['serial']
+        elif text(row, '데이터출처명') == '국세법령정보시스템':
+            parsed = nts_court_case(number, '', day[:4])
+            if not parsed:
+                raise ValueError('CASE_OR_COURT_INVALID')
+            court, case_no = parsed
+            if court == NTS_NO_COURT:
+                supplied = re.sub(r'\s', '', text(row, '법원명'))
+                if NTS_COURT.fullmatch(supplied):
+                    court = supplied
         else:
             court, case_no = text(row, '법원명'), number
-        if not court or not case_numbers(case_no):
-            alternative = (nts_court_case(text(row, '사건번호'), text(row, '법원명'), day[:4])
-                           if text(row, '데이터출처명') == '국세법령정보시스템' else None)
-            if not alternative:
+            if not court or not case_numbers(case_no):
                 raise ValueError('CASE_OR_COURT_INVALID')
-            court, case_no = alternative
         title = page_text(text(row, '사건명').encode('utf-8'))
         if not title:
             raise ValueError('TITLE_MISSING')
@@ -631,6 +636,12 @@ class CollectionPaused(Exception):
     pass
 
 
+def check_summary(client, raw):
+    clean, _ = sanitized(strict_json(raw), getattr(client, 'credential', ''))
+    if clean != strict_json(raw) or credential_markers(raw):
+        raise ValueError('CREDENTIAL_BEARING_SUMMARY')
+
+
 def store_entry(client, out, entry, date, check_budget=lambda: None):
     """Fetch (detail kind) or take (listing kind) one summary and write it; returns its bytes."""
     target, sid = entry['target'], entry['id']
@@ -662,9 +673,7 @@ def store_entry(client, out, entry, date, check_budget=lambda: None):
     if target == 'decc' and not page_text(text(strict_json(raw), '재결요지').encode('utf-8')).strip():
         parts = members(raw)
         raw = b'{' + b','.join(v for k, v in parts.items() if k != 'summary_status') + b',"summary_status":"EMPTY_AT_SOURCE"}'
-    clean, _ = sanitized(strict_json(raw), getattr(client, 'credential', ''))
-    if clean != strict_json(raw) or credential_markers(raw):
-        raise ValueError('CREDENTIAL_BEARING_SUMMARY')
+    check_summary(client, raw)
     path = f'summaries/{target}/{sid}.json'
     entry.update(path=path, sha256=put_bytes(out, path, raw))
     return raw
@@ -743,6 +752,10 @@ def finish_reconciliation(out, manifest, date, targets):
         report['catalogs'][target] = {'new_missing': len(current.keys() - old.keys()),
             'disappeared': len(old.keys() - current.keys()), 'metadata_changed': len(changed),
             'list_calls': len(pages)}
+    previous = manifest.get('reconciliation', {})
+    for key in ('row_only', 'skipped_updated', 'unsupported'):
+        if previous.get(key, {}).get('date') == date:
+            report[key] = previous[key]
     manifest['reconciliation'] = report
     manifest['completeness'] = 'reconciled:' + date
 
@@ -759,11 +772,93 @@ def listing_due(entry, date):
     return any((checked - start).days < offset <= age for offset in (1, 3, 7, 14, 30))
 
 
+def refresh_listing(client, out, entry, date):
+    """Return whether the row was accepted. Keep a verified receipt on validation failure."""
+    row = entry['refresh_row']
+    if entry['status'] != 'PENDING':
+        try:
+            raw = listing_bytes(row)
+            summary = strict_json(raw)
+            if validated(row, summary, entry['target'], 'listing')['date'] > date:
+                raise ValueError('DATE_IN_FUTURE')
+            check_summary(client, raw)
+        except ValueError as exc:
+            code = str(exc) if str(exc) in ERROR_CODES else 'REFRESH_VALIDATION_OR_REQUEST_FAILED'
+            if entry['status'] == 'SUCCESS':
+                entry.update(refresh_error=code, refresh_attempt_date=date)
+                return False
+            entry['reason'] = code
+        else:
+            sha = digest(raw)
+            path = f"summaries/{entry['target']}/{entry['id']}-r{sha}.json"
+            put_bytes(out, path, raw)
+            entry.update(path=path, sha256=sha, status='SUCCESS')
+            entry.pop('reason', None)
+    if entry['status'] != 'SUCCESS':
+        entry.pop('path', None)
+        entry.pop('sha256', None)
+    entry.update(row=row, kind='listing')
+    entry.pop('listing_since', None)
+    entry.pop('listing_checked', None)
+    return True
+
+
+def refresh_local_rows(client, out, manifest, date, checkpoint):
+    report = manifest.setdefault('reconciliation', {})
+    obsolete = []
+    pending = 0
+
+    def flush():
+        checkpoint(force=True)
+        for path in obsolete:
+            (out / path).unlink(missing_ok=True)
+        obsolete.clear()
+
+    for entry in manifest['documents']:
+        if 'refresh_row' not in entry:
+            continue
+        row = entry['refresh_row']
+        kind = default_kind(row, entry['target'])
+        old_path = entry.get('path')
+        if kind == 'skipped':
+            if entry['kind'] == 'skipped':
+                entry['row'] = row
+                counter = 'skipped_updated'
+            else:
+                entry['refresh_error'] = 'REFRESH_SOURCE_UNSUPPORTED'
+                counter = 'unsupported'
+        elif kind == 'listing' and entry['kind'] == 'listing':
+            if (entry['status'] == 'SUCCESS' and entry.get('refresh_error')
+                    and entry.get('refresh_attempt_date') == date):
+                continue
+            counter = 'row_only' if refresh_listing(client, out, entry, date) else None
+        else:
+            continue
+
+        if counter:
+            entry.pop('refresh_row')
+            entry.pop('refresh_attempt_date', None)
+            if counter != 'unsupported':
+                entry.pop('refresh_error', None)
+            if report.get(counter, {}).get('date') != date:
+                report[counter] = {'date': date, 'count': 0}
+            report[counter]['count'] += 1
+            if old_path and old_path != entry.get('path'):
+                obsolete.append(old_path)
+        pending += 1
+        if pending == 2000:
+            flush()
+            pending = 0
+    if pending:
+        flush()
+
+
 def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit):
     """A durable daily cap; a failed replacement leaves the previous verified summary intact."""
     ledger = manifest.setdefault('refresh_budget', {'date': date, 'attempts': 0})
     if ledger['date'] != date:
         ledger.update(date=date, attempts=0)
+    refresh_local_rows(client, out, manifest, date, checkpoint)
     for entry in manifest['documents']:
         if entry.get('refresh_attempt_date') == date:
             continue
@@ -779,8 +874,6 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
         candidate = dict(entry, row=row, kind=default_kind(row, entry['target']))
         calls_before = client.calls
         try:
-            if candidate['kind'] == 'skipped':
-                raise ValueError('REFRESH_SOURCE_UNSUPPORTED')
             with tempfile.TemporaryDirectory() as stage:
                 raw = store_entry(client, Path(stage), candidate, date, check_budget)
                 if entry['kind'] == 'detail' and candidate['kind'] == 'listing':
