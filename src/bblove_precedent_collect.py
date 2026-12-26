@@ -694,6 +694,7 @@ def recover_transient(client, out, manifest, date, check_budget, checkpoint, lim
         eligible = []
         for entry in manifest['documents']:
             if (entry['target'] not in targets or entry['status'] != 'FAILED' or entry.get('reason') in PERMANENT_FAILURES
+                    or (targets == ('decc',) and 'refresh_row' in entry)
                     or entry.get('frozen') or entry.get('attempts', 0) >= MAX_TRANSIENT_ATTEMPTS):
                 continue
             if entry.get('reason') == 'DATE_IN_FUTURE' and row_date(entry['row'], entry['target']) > date:
@@ -706,7 +707,8 @@ def recover_transient(client, out, manifest, date, check_budget, checkpoint, lim
     while recovery['cursor'] < len(recovery['queue']):
         check_budget()
         entry = indexed[tuple(recovery['queue'][recovery['cursor']])]
-        if entry['status'] == 'FAILED' and entry['target'] in targets:
+        if (entry['status'] == 'FAILED' and entry['target'] in targets
+                and not (targets == ('decc',) and 'refresh_row' in entry)):
             candidate = dict(entry)
             try:
                 # Validate in isolation: a failed refresh must not overwrite the old cache.
@@ -947,6 +949,11 @@ def optional_details(client, out, manifest, date, check_budget, checkpoint, entr
     """Spend spare calls only. Reserve one attempt before each single-shot request."""
     day = datetime.strptime(date, '%Y%m%d')
     if committee:
+        # Keep earlier queued rows on hold until a new full comparison clears the alarm.
+        if manifest.get('reconciliation', {}).get('mass_change'):
+            return
+        entries = sorted((e for e in entries if 'refresh_row' in e),
+                         key=lambda e: e['status'] == 'FAILED')
         limit = min(limit, precedent_daily_ceiling(day) // 10)
         key = 'refresh_budget'
     else:
@@ -957,12 +964,13 @@ def optional_details(client, out, manifest, date, check_budget, checkpoint, entr
     for entry in entries:
         if ledger['attempts'] >= limit:
             break
-        if entry['status'] != 'SUCCESS' or entry.get('refresh_attempt_date') == date:
+        if entry.get('refresh_attempt_date') == date:
             continue
         if committee:
-            if 'refresh_row' not in entry or entry.get('refresh_failures', 0) >= 3:
+            if entry['status'] not in ('SUCCESS', 'FAILED') or entry.get('refresh_failures', 0) >= 3:
                 continue
-        elif entry.get('empty_next', date) > date or entry.get('empty_checked') == date:
+        elif (entry['status'] != 'SUCCESS' or entry.get('empty_next', date) > date
+              or entry.get('empty_checked') == date):
             continue
         row = entry.get('refresh_row', entry['row']) if committee else entry['row']
         candidate = dict(entry, row=row)
@@ -1012,21 +1020,22 @@ def optional_details(client, out, manifest, date, check_budget, checkpoint, entr
             ledger['filled'] = ledger.get('filled', 0) + 1
             for field in ('empty_since', 'empty_next', 'empty_checked'):
                 entry.pop(field, None)
-        old_path, old_hash = entry['path'], entry['sha256']
+        old_path, old_hash = entry.get('path'), entry.get('sha256')
         sha = digest(raw)
         path = f"summaries/{entry['target']}/{entry['id']}-r{sha}.json"
         put_bytes(out, path, raw)
         entry.update(row=row, path=path, sha256=sha)
         if committee:
             ledger['updated'] = ledger.get('updated', 0) + 1
-            for field in ('refresh_row', 'refresh_error', 'refresh_failures'):
+            entry['status'] = 'SUCCESS'
+            for field in ('refresh_row', 'refresh_error', 'refresh_failures', 'reason', 'attempts', 'frozen'):
                 entry.pop(field, None)
         elif sha != old_hash:
             manifest['date'] = date
             manifest.setdefault('reconciliation', {}).setdefault('changed', []).append(
                 dict(target=entry['target'], id=entry['id'], old_sha256=old_hash, sha256=sha, date=date))
         checkpoint(force=True)
-        if old_path != path:
+        if old_path and old_path != path:
             (out / old_path).unlink(missing_ok=True)
     if not committee and (dest := os.getenv('GITHUB_STEP_SUMMARY')):
         with open(dest, 'a', encoding='utf-8') as stream:

@@ -158,6 +158,73 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual(len(c.ids_received), int(n < 5))
             self.assertEqual(pc.documents_sha256(m['documents']), before)
 
+    def test_failed_decision_recovery_and_export(self):
+        # A detail mismatch leaves a receipt but must not trigger a retry on its own.
+        m = self.collect(Decisions(40, 1, mismatch=True), 0)
+        entry = m['documents'][0]
+        self.assertEqual(entry['reason'], 'LIST_DETAIL_MISMATCH')
+        old = self.out / entry['path']
+        c = Decisions(40, 1)
+        self.collect(c, 1)
+        self.assertEqual(c.ids_received, [])
+        c = Decisions(40)
+        m = self.collect(c, 2)
+        self.assertEqual(c.ids_received, [900001])
+        entry = m['documents'][0]
+        self.assertEqual(entry['status'], 'SUCCESS')
+        self.assertNotIn('reason', entry)
+        self.assertFalse(old.exists())
+        release = committee.export(self.out, self.out / 'restored')
+        self.assertIn(entry['id'], release['records'])
+
+    def test_missing_receipt_priority_and_cap(self):
+        class Unavailable(Decisions):
+            def get(self, endpoint, params, **kwargs):
+                if params.get('ID') == '900001':
+                    self.calls += 1
+                    raise ValueError('REQUEST_FAILED_AFTER_RETRIES')
+                return super().get(endpoint, params, **kwargs)
+
+        m = self.collect(Unavailable(40), 0)
+        self.assertNotIn('path', m['documents'][0])
+        c = Decisions(41, 2)
+        m = self.collect(c, 1, refresh_limit=1)
+        self.assertEqual(c.ids_received, [900041, 900002])
+        self.assertEqual(m['documents'][0]['status'], 'FAILED')
+        self.assertEqual(m['refresh_budget']['attempts'], 1)
+        c = Decisions(41, 2)
+        m = self.collect(c, 2, refresh_limit=1)
+        self.assertEqual(c.ids_received, [900001])
+        self.assertEqual(m['documents'][0]['status'], 'SUCCESS')
+        self.assertIn('-r', m['documents'][0]['path'])
+
+    def test_failed_refresh_retains_reason_and_stops(self):
+        m = self.collect(Decisions(40, 1, mismatch=True), 0)
+        original = m['documents'][0]
+        for n in range(1, 5):
+            c = Decisions(40)
+            with patch.object(pc, 'summary_bytes', side_effect=ValueError('INVALID')):
+                m = self.collect(c, n)
+            self.assertEqual(len(c.ids_received), int(n <= 3))
+            for key in ('status', 'reason', 'path', 'sha256', 'row'):
+                self.assertEqual(m['documents'][0][key], original[key])
+        self.assertEqual(m['documents'][0]['refresh_failures'], 3)
+
+    def test_mass_change_holds_existing_queue_until_full_scan(self):
+        self.collect(Decisions(250), 0)
+        m = self.collect(Decisions(250, 1), 1, overlap_limit=3, refresh_limit=0)
+        queued = m['documents'][0]['refresh_row']
+        for n, overlap in ((2, 3), (3, 2)):
+            c = Decisions(250, 13)
+            m = self.collect(c, n, overlap_limit=overlap)
+            self.assertEqual(m['reconciliation']['mass_change'], 13)
+            self.assertEqual(c.ids_received, [])
+            self.assertEqual(m['documents'][0]['refresh_row'], queued)
+        c = Decisions(250, 1)
+        m = self.collect(c, 4, overlap_limit=3)
+        self.assertEqual(c.ids_received, [900001])
+        self.assertNotIn('refresh_row', m['documents'][0])
+
     def test_schedule(self):
         self.collect(Tax(), 0)
         calls = []
