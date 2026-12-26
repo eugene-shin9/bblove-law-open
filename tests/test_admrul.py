@@ -203,7 +203,7 @@ class AdminRules(unittest.TestCase):
         prefixed = dict(original, 행정규칙종류='국세청훈령')
         self.collected(Fake([original]))
         prefixed_client = Fake([prefixed])
-        self.assertTrue(A.collect(prefixed_client, self.raw, LATER))
+        self.assertTrue(A.collect(prefixed_client, self.raw, '20261022'))
         self.assertTrue(all(endpoint == 'lawSearch.do' for endpoint, _, _ in prefixed_client.requests))
         for detail_row in (original, prefixed):
             with self.subTest(detail_kind=detail_row['행정규칙종류']):

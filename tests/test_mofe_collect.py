@@ -140,9 +140,9 @@ class CollectTests(unittest.TestCase):
         rows, transport = self.world(n=3)
         transport.details[ntt(2)] = detail_html(rows[1]).decode('utf-8').encode('euc-kr')
         public, _ = self.exclude(transport)
-        self.assertEqual([(e['id'], e['reason']) for e in public['excluded']], [(ntt(2), 'MOFE_DETAIL_FAILED')])
+        self.assertEqual([(e['id'], e['reason']) for e in public['excluded']], [(ntt(2), 'MOFE_RESPONSE_ENCODING')])
         cached = json.loads((self.out / 'manifest.json').read_text(encoding='utf-8'))['excluded']
-        self.assertIn("can't decode byte", cached[0]['reason'])
+        self.assertEqual(cached[0]['reason'], 'MOFE_RESPONSE_ENCODING')
 
     def test_public_manifest_without_exclusions_has_an_empty_list(self):
         rows, transport = self.world(n=3)
@@ -170,16 +170,16 @@ class CollectTests(unittest.TestCase):
         entry = json.loads((self.out / 'manifest.json').read_text())['documents'][1]
         self.assertFalse(entry.get('failed_on'))
 
-    def test_full_walk_then_incremental_stop_and_export(self):
+    def test_repeated_full_walk_and_export(self):
         rows, transport = self.world()
         self.assertTrue(M.collect(client(transport), self.out, '20261105'))
         manifest = json.loads((self.out / 'manifest.json').read_text(encoding='utf-8'))
         self.assertEqual((manifest['status'], manifest['pages'], len(manifest['documents'])), ('COMPLETE', 3, 13))  # page 3 is the empty end marker
         self.assertEqual(sum('CaseView' in u for u in transport.urls), 13)
-        # A second run: page 1 unchanged → stops after one list request, re-fetches nothing.
+        # An unchanged first page cannot establish that older rows are unchanged.
         before = len(transport.urls)
         self.assertTrue(M.collect(client(transport), self.out, '20261112'))
-        self.assertEqual(transport.urls[before:], [M.LIST_URL.format(page=1)])
+        self.assertEqual(transport.urls[before:], [M.LIST_URL.format(page=n) for n in (1, 2, 3, 3)])
         manifest = json.loads((self.out / 'manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(len(manifest['documents']), 13)
         self.assertTrue(all(e['reused'] for e in manifest['documents']))

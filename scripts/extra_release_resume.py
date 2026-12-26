@@ -20,7 +20,7 @@ from bblove_treaty_collect import legacy_multilateral_failure
 TAG = re.compile(r'extra-[0-9]{8}-r[0-9]+-a[0-9]+(?:-partial)?')
 EXTRA_RAW = re.compile(r'raw/([0-9]{1,12})\.json')
 TREATY_RAW = re.compile(r'raw/([0-9]{1,12})/(ko|en)\.json')
-COMMON_STATE_FILES = ('catalog.json', 'outcomes.json')
+COMMON_STATE_FILES = ('catalog.json', 'outcomes.json', 'review.json')
 STATE_FILES = (*COMMON_STATE_FILES, DETAIL_STATE_FILE)
 TREATY_STATE_FILES = (*COMMON_STATE_FILES, 'run-error.json')
 

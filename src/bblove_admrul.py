@@ -6,6 +6,7 @@ fail closed. Nothing in this module contacts DRF except the collect command.
 import argparse
 from collections import Counter, defaultdict
 from copy import deepcopy
+from datetime import datetime
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -18,7 +19,7 @@ import tempfile
 import traceback
 import unicodedata
 
-from bblove_law_all import (BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
+from bblove_law_all import (REUSE_WINDOW, write_raw, BUDGET_REASONS, DAILY_CALL_CAP, Client, DailyLedgerError,
                             collection_complete, collector_daily_calls, finish_daily_calls,
                             partial_collection_outcome, report_collection_exit, safe_reason,
                             save, stamp, today, write_outputs)
@@ -805,6 +806,69 @@ def scope_failure(count, previous_count):
     return None
 
 
+def has_body(doc):
+    try:
+        return bool(body_text(doc['AdmRulService'].get('조문내용')))
+    except ValueError:
+        return False
+
+
+def review_received(client, out, manifest, extra_titles, extra_editions):
+    day = datetime.fromisoformat(manifest['date']).date()
+    state = manifest['review']
+    due = []
+    for entry in manifest['documents']:
+        if not entry.get('reused'):
+            continue
+        when = datetime.fromisoformat(entry.get('checked_on') or entry.get('collected_at') or '0001-01-01').date()
+        if day - when > REUSE_WINDOW:
+            due.append((when, entry))
+    remaining = len(due)
+    for _, entry in sorted(due, key=lambda item: item[0]):
+        if max(client.calls, state['calls']) >= ADMRUL_DAILY_LIMIT or state['streak'] >= 10:
+            break
+        target = out / entry['path']
+        reason = None
+        try:
+            params = {'target': 'admrul', 'ID': entry['mst']}
+            if isinstance(client, Client):
+                _, raw = client.get('lawService.do', params, original=True, attempts=1)
+            else:
+                _, raw = client.get('lawService.do', params, original=True)
+            old, new = strict_json(target.read_bytes()), strict_json(raw)
+            if isinstance(new, dict) and isinstance(new.get('AdmRulService'), dict) and has_body(old) and not has_body(new):
+                raise ValueError('ADMRUL_BODY_LOSS')
+            marks = dict(images_removed=0, scripts_removed=0, articles_merged=0)
+            _, arts = validate_raw(raw, entry['row'], manifest['date'], getattr(client, 'credential', ''), marks,
+                                   extra_titles=extra_titles, title_search=edition_key(entry['row']) in extra_editions)
+            if old != new:
+                write_raw(target, raw)
+                entry.update(sha256=hashlib.sha256(raw).hexdigest(), reused=False, collected_at=stamp())
+                state['changed'] += 1
+            entry.pop('reason', None)
+            entry.update(status='SUCCESS', articles=len(arts), **marks)
+        except DailyLedgerError:
+            raise
+        except Exception as exc:
+            reason = code(exc, 'ADMRUL_DETAIL_FAILED')
+            if reason in BUDGET_REASONS:
+                break
+        entry['checked_on'] = manifest['date']
+        state['calls'] += 1
+        state['streak'] = state['streak'] + 1 if reason else 0
+        if reason:
+            failures = state['failures']
+            failures[reason] = failures.get(reason, 0) + 1
+        remaining -= 1
+        save(out / 'manifest.json', manifest)
+    if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(dest, 'a') as stream:
+            print('admrul review', state['calls'], 'changed', state['changed'],
+                  'failures', state['failures'], 'remaining', remaining, file=stream)
+            if state['calls'] >= 50 and state['changed'] * 5 > state['calls']:
+                print('admrul REVIEW_HIGH_CHANGE', file=stream)
+
+
 def collect(client, out, date, kind_counts=None):
     out = Path(out)
     check_date(date, 'collection date')
@@ -818,6 +882,9 @@ def collect(client, out, date, kind_counts=None):
                    if e.get('reason') == NOT_YET_EFFECTIVE and e.get('previous_edition_dropped')}
     manifest = {'schema': 2, 'policy': POLICY, 'scope': SCOPE, 'date': date, 'status': 'INCOMPLETE',
                 'started_at': stamp(), 'documents': [], 'excluded': [], 'api_calls': 0}
+    manifest['review'] = previous.get('review', {})
+    if manifest['review'].get('day') != date:
+        manifest['review'] = dict(day=date, calls=0, changed=0, failures={}, streak=0)
     previous_titles = ([e['title'] for e in old.values() if 'title' in e]
                        if previous.get('status') == 'COMPLETE' else previous.get('last_complete_titles', []))
     progress, extra_editions, observed_codes = {}, set(), {}
@@ -881,7 +948,7 @@ def collect(client, out, date, kind_counts=None):
             cached = old.get(entry['id'], {})
             if cached.get('row') == row:
                 # Preserve receipts for entries not reached before this run's budget.
-                entry.update({k:cached[k] for k in ('sha256','collected_at') if k in cached})
+                entry.update({k:cached[k] for k in ('sha256','collected_at','checked_on') if k in cached})
             manifest['documents'].append(entry)
     # Pair info lives on the not-yet-effective entry only, and only when the
     # in-force edition really went to documents (not excluded as out of scope).
@@ -905,10 +972,13 @@ def collect(client, out, date, kind_counts=None):
             raw = target.read_bytes() if target.exists() else b''
             reuse = (cached.get('row') == entry['row'] and cached.get('sha256') == hashlib.sha256(raw).hexdigest())
             if not reuse:
+                entry.pop('checked_on', None)
                 _, raw = client.get('lawService.do', {'target': 'admrul', 'ID': entry['mst']}, original=True)
             safe_raw(raw, getattr(client, 'credential', ''))
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)  # safe exact original, even when semantic validation fails
+            if not reuse:
+                target.write_bytes(raw)
+                entry['checked_on'] = date
             entry.update(sha256=hashlib.sha256(raw).hexdigest(), reused=reuse,
                          collected_at=cached.get('collected_at', stamp()) if reuse else stamp())
             _, arts = validate_raw(raw, entry['row'], date, getattr(client, 'credential', ''), entry,
@@ -925,6 +995,8 @@ def collect(client, out, date, kind_counts=None):
             budget = reason in BUDGET_REASONS
         manifest['api_calls'] = client.calls
         save(path, manifest)
+    if not budget and not scope_error and all(e.get('reused') or e['status'] == 'SUCCESS' for e in documents):
+        review_received(client, out, manifest, extra_titles, extra_editions)
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(summary, 'a', encoding='utf-8') as stream:
             stream.write('\n`extra_org_codes=' + json.dumps(observed_codes, ensure_ascii=False, sort_keys=True) + '`\n')

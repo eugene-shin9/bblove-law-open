@@ -1,16 +1,15 @@
-"""재정경제부(구 기획재정부) 세법해석 사례 incremental collector (mofe.go.kr, public HTML).
+"""재정경제부(구 기획재정부) 세법해석 사례 collector (mofe.go.kr, public HTML).
 
 Source: https://mofe.go.kr/lw/intrprt/TaxLawIntrPrtCaseList.do (bbsId MOSFBBS_000000000237), a
 public board of the ministry's own tax-law interpretation replies (저작권법 제24조의2 공공저작물).
 No credential is involved. Pacing: one request per 1.5 s, one in flight, bounded by --seconds.
 
-List pages are newest first. A run walks page 1 onward and stops at the first page whose rows are
-all already collected with unchanged list rows, unless --full is given. Detail pages are fetched
-once per id and kept as the four labelled sections only (질문요지·사실관계·회신·관계법령); no
-HTML, scripts or attachments are stored. The export is one JSON file for the private loader.
+A completed daily walk supplies the newest-first rows for every run that day.
+New and edited rows take priority over periodic checks of the four reply
+sections. Only extracted text is retained.
 """
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import html
 import json
@@ -25,6 +24,8 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from bblove_law_all import now, save, scheduled_day_changed, stamp, today, write_step_output
 from bblove_storage import strict_json
+from mofe_pii_scan import PATTERNS, pii_text
+from bblove_law_all import write_raw
 
 SCHEMA = 1
 POLICY = 'mofe-tax-interpretations-v1'
@@ -34,7 +35,7 @@ LIST_URL = BASE + 'TaxLawIntrPrtCaseList.do?bbsId=' + BBS_ID + '&menuNo=8120300&
 DETAIL_URL = BASE + 'TaxLawIntrPrtCaseView.do?bbsId=' + BBS_ID + '&searchNttId1={id}'
 SECTIONS = ('질문요지', '사실관계', '회신', '관계법령')
 ID_PATTERN = re.compile(r'MOSF_[0-9]{15}')
-DOC_PATTERN = re.compile(r'[가-힣]+과-[0-9]{1,8}')
+DOC_PATTERN = re.compile(r'[가-힣]+과-[0-9]{1,8}(?![\d‐‑–—−－~-]|[.,/·]\d)')
 REASON_PATTERN = re.compile(r'[A-Z][A-Z0-9_]*')
 MAX_PAGES = 300
 MAX_BYTES = 4 * 1024 * 1024
@@ -64,8 +65,8 @@ class Client:
             raise ValueError('MOFE_RESPONSE_TOO_LARGE')
         return data
 
-    def get(self, url):
-        for attempt in range(3):
+    def get(self, url, *, attempts=3):
+        for attempt in range(attempts):
             wait = max(0.0, self.last + self.interval - time.monotonic())
             if time.monotonic() + wait + 35 >= self.deadline:
                 raise Budget('COLLECTION_BUDGET_EXHAUSTED')
@@ -77,7 +78,7 @@ class Client:
             try:
                 return self.transport(url, 30)
             except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-                if attempt == 2:
+                if attempt + 1 == attempts:
                     raise ValueError('MOFE_REQUEST_FAILED') from None
                 time.sleep(self.interval * (attempt + 2))
 
@@ -98,10 +99,21 @@ def iso_date(value):
     return digits[:4] + '.' + digits[4:6] + '.' + digits[6:] + '.'
 
 
+def decode_response(raw):
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise ValueError('MOFE_RESPONSE_ENCODING') from None
+
+
+def reason_code(exc):
+    return str(exc) if REASON_PATTERN.fullmatch(str(exc)) else 'MOFE_RESPONSE_INVALID'
+
+
 def parse_list(raw):
     """Rows of ul.explnList only. The site's menu leaves some <li> unclosed, so nesting is not
     tracked: the list block is cut out by its own markers and each <li> inside it is read alone."""
-    text = raw.decode('utf-8', errors='strict')
+    text = decode_response(raw)
     block = re.search(r'<ul class="[^"]*\bexplnList\b[^"]*"[^>]*>(.*?)</ul>', text, re.S)
     if not block:
         raise ValueError('MOFE_LIST_LAYOUT')
@@ -124,7 +136,7 @@ def parse_list(raw):
 
 
 def parse_detail(raw):
-    text = raw.decode('utf-8', errors='strict')
+    text = decode_response(raw)
     board = re.search(r'<div class="detailBoard"[^>]*>(.*)', text, re.S)
     if not board:
         raise ValueError('MOFE_DETAIL_LAYOUT')
@@ -135,7 +147,7 @@ def parse_detail(raw):
     sections = {}
     for name, content in re.findall(r'<h4 class="taxLawCase"[^>]*>\s*(.*?)\s*</h4>\s*<div class="editorCont taxLawCase"[^>]*>(.*?)</div>\s*(?=<h4 class="taxLawCase"|<div class="btn|<!--|</div>)', body, re.S):
         sections[clean(name)] = clean(content)
-    if not title or not doc or not date or set(sections) < set(SECTIONS):
+    if not title or not doc or not date or not set(SECTIONS) <= sections.keys():
         raise ValueError('MOFE_DETAIL_SECTIONS')
     doc_match = DOC_PATTERN.search(clean(doc[1]))
     date_match = re.search(r'\d{4}\.\s*\d{1,2}\.\s*\d{1,2}', clean(date[1]))
@@ -145,50 +157,122 @@ def parse_detail(raw):
                 sec={k: sections[k] for k in SECTIONS})
 
 
+def review_received(client, out, manifest, stop):
+    day = datetime.fromisoformat(manifest['date']).date()
+    state = manifest['review']
+    queue = []
+    for entry in manifest['documents']:
+        checked = entry.get('checked_on') or entry.get('collected_at') or '0001-01-01'
+        when = datetime.fromisoformat(checked).date()
+        if entry.get('reused') and not entry.get('missing_since') and (day - when).days >= 28:
+            queue.append((when, entry['id'], entry))
+    remaining = len(queue)
+    for _, sid, entry in sorted(queue):
+        if state['used'] >= 250 or state['streak'] >= 10 or (stop and stop()):
+            break
+        reason = None
+        try:
+            url = DETAIL_URL.format(id=sid)
+            raw = client.get(url, attempts=1) if isinstance(client, Client) else client.get(url)
+            detail = parse_detail(raw)
+            target = out / entry['path']
+            old = strict_json(target.read_bytes())
+            new = dict(id=sid, **detail)
+            if detail['doc'] != entry['doc'] or detail['date'] != entry['date']:
+                reason = 'MOFE_LIST_DETAIL_MISMATCH'
+            elif any(pattern.search(pii_text(value)) for value in (detail['title'], *detail['sec'].values())
+                     for pattern in PATTERNS.values()):
+                reason = 'PRIVACY'
+            elif any(old['sec'][k].strip() and not new['sec'][k].strip() for k in SECTIONS):
+                reason = 'BODY_LOSS'
+            elif old != new:
+                payload = json.dumps(new, ensure_ascii=False, indent=1).encode()
+                write_raw(target, payload)
+                entry.update(sha256=hashlib.sha256(payload).hexdigest(), collected_at=stamp(), reused=False)
+                state['changed'] += 1
+        except Budget:
+            break
+        except (ValueError, OSError) as exc:
+            reason = reason_code(exc)
+        entry['checked_on'] = manifest['date']
+        state['used'] += 1
+        state['calls'] += 1
+        state['streak'] = state['streak'] + 1 if reason else 0
+        if reason:
+            failures = state['failures']
+            failures[reason] = failures.get(reason, 0) + 1
+        remaining -= 1
+        # A checkpoint saved mid-review still needs final request accounting.
+        save(out / 'manifest.json', dict(manifest, status='INCOMPLETE', requests=client.calls))
+    if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+        with open(dest, 'a') as stream:
+            print('mofe review', state['calls'], 'changed', state['changed'],
+                  'failures', state['failures'], 'remaining', remaining, file=stream)
+            if state['calls'] >= 50 and state['changed'] * 5 > state['calls']:
+                print('mofe REVIEW_HIGH_CHANGE', file=stream)
+
+
 def collect(client, out, date, full=False, stop=None):
     out = Path(out)
     manifest_path = out / 'manifest.json'
     previous = strict_json(manifest_path.read_bytes()) if manifest_path.exists() else {}
     prior = {e['id']: e for e in previous.get('documents', [])}
     excluded = {e['id']: e for e in previous.get('excluded', [])}
-    full = full or previous.get('status') != 'COMPLETE'
+    removed = {e['id']: e for e in previous.get('removed', [])}
+    day = datetime.fromisoformat(date).date()
+    week = (day - timedelta(days=day.weekday())).isoformat()
+    state = previous.get('review', {})
+    if state.get('day') != date:
+        state = dict(day=date, week=week, used=state['used'] if state.get('week') == week else 0,
+                     calls=0, changed=0, failures={}, streak=0)
     old = {e['id']: e for e in previous.get('documents', []) if e.get('status') == 'SUCCESS'}
     manifest = dict(schema=SCHEMA, policy=POLICY, date=date, status='INCOMPLETE', started_at=stamp(),
-                    source=LIST_URL.split('?')[0], documents=[], pages=0, requests=0, mode='full' if full else 'incremental')
+                    source=LIST_URL.split('?')[0], documents=[], pages=0, requests=0, mode='full', review=state)
     if 'pending_loss' in previous:
         manifest['pending_loss'] = previous['pending_loss']
     previous_size = 0
     seen, listed = set(), []
     try:
-        for page in range(1, MAX_PAGES + 1):
-            rows = parse_list(client.get(LIST_URL.format(page=page)))
-            manifest['pages'] = page
-            if not rows:
-                if page == 1:
-                    raise ValueError('MOFE_LIST_EMPTY')  # the newest page always has rows
-                rows = parse_list(client.get(LIST_URL.format(page=page)))
-                if not rows:
-                    if previous_size == 10 and parse_list(client.get(LIST_URL.format(page=page + 1))):
-                        raise ValueError('MOFE_LIST_GAP')
-                    break
-            previous_size = len(rows)
-            fresh = [r for r in rows if r['id'] not in seen]
-            seen.update(r['id'] for r in rows)
-            listed.extend(fresh)
-            unchanged = all(old.get(r['id'], {}).get('row') == r for r in rows)
-            if not fresh and full:
-                raise ValueError('MOFE_LIST_DUPLICATE')
-            if not full and (not fresh or unchanged):
-                break
-            if stop and stop():
-                raise Budget('COLLECTION_BUDGET_EXHAUSTED')
+        if previous.get('walked_on') == date:
+            listed = previous['listing']
+            seen = {r['id'] for r in listed}
+            manifest['pages'] = previous['pages']
         else:
-            raise ValueError('MOFE_PAGE_LIMIT')
-        if not full:
-            # Keep everything collected earlier that this incremental walk did not revisit.
-            listed.extend(e['row'] for i, e in old.items() if i not in seen)
-        listed.extend(e['row'] for i, e in prior.items() if i not in seen and i not in old)
-        listed.extend(e['row'] for i, e in excluded.items() if i not in seen)
+            for page in range(1, MAX_PAGES + 1):
+                rows = parse_list(client.get(LIST_URL.format(page=page)))
+                manifest['pages'] = page
+                if not rows:
+                    if page == 1:
+                        raise ValueError('MOFE_LIST_EMPTY')  # the newest page always has rows
+                    rows = parse_list(client.get(LIST_URL.format(page=page)))
+                    if not rows:
+                        if previous_size == 10 and parse_list(client.get(LIST_URL.format(page=page + 1))):
+                            raise ValueError('MOFE_LIST_GAP')
+                        break
+                previous_size = len(rows)
+                fresh = [r for r in rows if r['id'] not in seen]
+                seen.update(r['id'] for r in rows)
+                listed.extend(fresh)
+                if not fresh:
+                    raise ValueError('MOFE_LIST_DUPLICATE')
+                if stop and stop():
+                    raise Budget('COLLECTION_BUDGET_EXHAUSTED')
+            else:
+                raise ValueError('MOFE_PAGE_LIMIT')
+        manifest.update(walked_on=date, listing=listed)
+        for sid in seen:
+            removed.pop(sid, None)
+        for sid, item in (prior | excluded).items():
+            if sid in seen:
+                item.pop('missing_since', None)
+                continue
+            since = item.setdefault('missing_since', date)
+            if since < date:
+                removed[sid] = dict(id=sid, missing_since=since)
+                excluded.pop(sid, None)
+                prior.pop(sid, None)
+            elif sid not in excluded:
+                manifest['documents'].append(item)
         for row in listed:
             item = excluded.get(row['id'])
             if item and datetime.fromisoformat(date).isocalendar()[:2] == datetime.fromisoformat(item['failed_on'][-1]).isocalendar()[:2]:
@@ -200,6 +284,7 @@ def collect(client, out, date, full=False, stop=None):
             target = out / entry['path']
             if cached and cached.get('row') == row and target.exists() \
                     and hashlib.sha256(target.read_bytes()).hexdigest() == cached.get('sha256'):
+                entry['checked_on'] = cached.get('checked_on')
                 entry.update(status='SUCCESS', sha256=cached['sha256'], collected_at=cached.get('collected_at'), reused=True)
                 manifest['documents'].append(entry)
                 continue
@@ -210,7 +295,7 @@ def collect(client, out, date, full=False, stop=None):
                 payload = json.dumps(dict(id=row['id'], **detail), ensure_ascii=False, indent=1).encode('utf-8')
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(payload)
-                entry.update(status='SUCCESS', sha256=hashlib.sha256(payload).hexdigest(), collected_at=stamp(), reused=False)
+                entry.update(status='SUCCESS', sha256=hashlib.sha256(payload).hexdigest(), collected_at=stamp(), checked_on=date, reused=False)
                 excluded.pop(row['id'], None)
             except Budget:
                 if item:
@@ -219,7 +304,7 @@ def collect(client, out, date, full=False, stop=None):
                 manifest['documents'].append(entry)
                 raise
             except ValueError as exc:
-                entry.update(status='FAILED', reason=str(exc))
+                entry.update(status='FAILED', reason=reason_code(exc))
                 entry['failed_on'] = sorted(set(failures) | {date})
                 if len(entry['failed_on']) >= 3:
                     excluded[row['id']] = entry
@@ -238,9 +323,15 @@ def collect(client, out, date, full=False, stop=None):
                                      if r['id'] not in prior and r['id'] not in reached and r['id'] not in excluded)
     except ValueError as exc:
         manifest['status'] = 'FAILED'
-        manifest['stop_reason'] = str(exc)
+        manifest['stop_reason'] = reason_code(exc)
         manifest['documents'] = previous.get('documents', [])
     manifest['excluded'] = list(excluded.values())
+    manifest['removed'] = sorted(removed.values(), key=lambda e: e['id'])
+    if manifest['status'] == 'COMPLETE':
+        review_received(client, out, manifest, stop)
+    for entry in manifest['documents'] + manifest['excluded']:
+        if 'reason' in entry and not REASON_PATTERN.fullmatch(entry['reason']):
+            entry['reason'] = 'MOFE_DETAIL_FAILED'
     manifest['requests'] = client.calls
     manifest['status_counts'] = {s: sum(e['status'] == s for e in manifest['documents']) for s in ('SUCCESS', 'FAILED', 'PENDING')}
     manifest['finished_at'] = stamp()
@@ -270,6 +361,9 @@ def export(out, dest):
     # A decode error quotes response bytes, so only fixed reason codes are published.
     excluded = [dict(id=e['id'], reason=e['reason'] if REASON_PATTERN.fullmatch(e['reason']) else 'MOFE_DETAIL_FAILED',
                      failed_on=e['failed_on']) for e in sorted(manifest.get('excluded', []), key=lambda e: e['id'])]
+    payload.update(excluded=excluded, removed=manifest.get('removed', []))
+    manifest.pop('listing', None)
+    manifest.pop('review', None)
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     (dest / 'mofe-export.json').write_text(json.dumps(payload, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
