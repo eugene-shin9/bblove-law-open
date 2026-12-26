@@ -806,11 +806,40 @@ def scope_failure(count, previous_count):
     return None
 
 
-def has_body(doc):
+def populated(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, dict):
+        value = list(value.values())
+    if isinstance(value, list):
+        return any(populated(item) for item in value)
+    raise ValueError('ADMRUL_BODY_LOSS')
+
+
+def check_sections(old, new):
+    previous = old.get('AdmRulService') if isinstance(old, dict) else None
+    current = new.get('AdmRulService') if isinstance(new, dict) else None
+    if not isinstance(previous, dict) or not isinstance(current, dict):
+        return  # A malformed incoming envelope is rejected by validate_raw.
+    for key in ('조문내용', '부칙', '별표', '첨부파일'):
+        before, after = previous.get(key, ''), current.get(key, '')
+        if not isinstance(before, (str, dict, list)) or not isinstance(after, (str, dict, list)):
+            raise ValueError('ADMRUL_BODY_LOSS')
+        if key == '부칙':
+            if isinstance(before, dict):
+                before = before.get('부칙내용', before)
+            if isinstance(after, dict):
+                after = after.get('부칙내용', '')
+        if populated(before) and not populated(after):
+            raise ValueError('ADMRUL_BODY_LOSS')
     try:
-        return bool(body_text(doc['AdmRulService'].get('조문내용')))
+        body_text(previous.get('조문내용'))
     except ValueError:
-        return False
+        return
+    try:
+        body_text(current.get('조문내용'))
+    except ValueError:
+        raise ValueError('ADMRUL_BODY_LOSS') from None
 
 
 def review_received(client, out, manifest, extra_titles, extra_editions):
@@ -836,8 +865,7 @@ def review_received(client, out, manifest, extra_titles, extra_editions):
             else:
                 _, raw = client.get('lawService.do', params, original=True)
             old, new = strict_json(target.read_bytes()), strict_json(raw)
-            if isinstance(new, dict) and isinstance(new.get('AdmRulService'), dict) and has_body(old) and not has_body(new):
-                raise ValueError('ADMRUL_BODY_LOSS')
+            check_sections(old, new)
             marks = dict(images_removed=0, scripts_removed=0, articles_merged=0)
             _, arts = validate_raw(raw, entry['row'], manifest['date'], getattr(client, 'credential', ''), marks,
                                    extra_titles=extra_titles, title_search=edition_key(entry['row']) in extra_editions)

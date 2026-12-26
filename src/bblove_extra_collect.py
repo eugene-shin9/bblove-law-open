@@ -2,7 +2,9 @@
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+import hashlib
 from html import unescape
+import json
 import os
 import re
 from string import punctuation
@@ -245,7 +247,12 @@ def safe_number(value):
     return value
 
 
-def list_page(doc, schema, stats, *, known=None, numbers=None):
+def invalid_key(row):
+    # No usable serial. Keep only a fingerprint, independent of key order and page shifts.
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def list_page(doc, schema, stats, *, known=None, numbers=None, invalid=None):
     root = object_at(doc, schema.list_root)
     total = numeric_count(root.get('totalCnt'))
     rows = root.get(schema.rows, [])
@@ -260,6 +267,8 @@ def list_page(doc, schema, stats, *, known=None, numbers=None):
             try:
                 key_id = serial(row.get(schema.serial))
             except ValueError:
+                if invalid is not None:
+                    invalid[invalid_key(row)] += 1
                 stats['list_serial_invalid'] += 1
                 continue
             if key_id in known:
@@ -280,6 +289,8 @@ def list_page(doc, schema, stats, *, known=None, numbers=None):
         try:
             sid = serial(row.get(schema.serial))
         except ValueError:
+            if invalid is not None:
+                invalid[invalid_key(row)] += 1
             stats['list_serial_invalid'] += 1
             continue
         if numbers is not None:
@@ -469,6 +480,13 @@ class Checkpoint:
                 or type(self.backfill) is not int or self.backfill < 0):
             raise ValueError('EXTRA_CHECKPOINT_INVALID')
         self.stats = read_diagnostics(catalog)
+        invalid = catalog.get('invalid_rows', {})
+        if (not isinstance(invalid, dict)
+                or any(not re.fullmatch('[a-f0-9]{64}', key) or type(n) is not int or n < 1
+                       for key, n in invalid.items())
+                or sum(invalid.values()) > self.stats['list_serial_invalid']):
+            raise ValueError('EXTRA_CHECKPOINT_INVALID')
+        self.invalid_rows = Counter(invalid)
         self.refresh = dict(catalog_checked=None, catalog_new_ids=0, catalog_observed_total=None)
         self.scan_day, self.pages, self.cursor = None, 0, 1
         if 'refresh' in catalog:
@@ -534,6 +552,8 @@ class Checkpoint:
     def save_catalog(self, **pending):
         if self.scan_day:
             pending['refresh'] = dict(self.refresh, day=self.scan_day, pages=self.pages, cursor=self.cursor)
+        if self.invalid_rows:
+            pending['invalid_rows'] = dict(self.invalid_rows)
         save_manifest(self.catalog_path, {'front': self.front, 'total': self.total, 'page': self.page, 'ids': self.ids,
                                           'numbers': self.numbers, 'backfill': self.backfill,
                                           **self.stats, **pending})
@@ -655,7 +675,8 @@ class Checkpoint:
             doc, _ = client.get('lawSearch.do', {'target': self.target, 'sort': schema.sort,
                                                 'page': self.page, 'display': PAGE_SIZE})
             stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
-            total, row_count, entries = list_page(doc, schema, stats, numbers=self.numbers)
+            total, row_count, entries = list_page(doc, schema, stats, numbers=self.numbers,
+                                                  invalid=self.invalid_rows)
             expected = min(PAGE_SIZE, total - self.catalog_rows)
             new = dict(entries)
             if ((self.total is not None and self.total != total) or row_count != expected
@@ -695,12 +716,20 @@ class Checkpoint:
             doc, _ = client.get('lawSearch.do', {'target': self.target, 'sort': schema.sort,
                                                 'page': number, 'display': PAGE_SIZE}, attempts=1)
             stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
-            observed, _, entries = list_page(doc, schema, stats, known=set(self.ids), numbers=self.numbers)
+            invalid = Counter()
+            observed, _, entries = list_page(doc, schema, stats, known=set(self.ids),
+                                             numbers=self.numbers, invalid=invalid)
             if observed * 2 < len(self.ids):
                 raise ValueError('EXTRA_CATALOG_TOTAL_MISMATCH')
             self.ids.update(entries)
-            if not deep:
-                self.stats = stats
+            # Known serials were skipped. Count identical malformed rows at most
+            # as often as they occurred together, even across front and deep scans.
+            self.invalid_rows |= invalid
+            stats['list_serial_invalid'] = max(self.stats['list_serial_invalid'], sum(self.invalid_rows.values()))
+            if deep:
+                for key in ('list_date_invalid', 'list_date_shapes'):
+                    stats[key] = self.stats[key]
+            self.stats = stats
             self.total = self.catalog_rows
             self.page = 1 + (self.total + PAGE_SIZE - 1) // PAGE_SIZE
             self.refresh['catalog_observed_total'] = observed

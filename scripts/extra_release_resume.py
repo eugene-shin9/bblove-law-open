@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 import zipfile
 
 from bblove_extra_collect import (DETAIL_STATE_FILE, EXTRA_DIAGNOSTIC_DEFAULTS, LEGACY_FAILURE_REASON,
-                                 SCHEMAS, TARGETS, open_checkpoint)
+                                 SCHEMAS, TARGETS, canonical_day, open_checkpoint)
 from bblove_law_all import save, write_outputs, write_raw
 from bblove_storage import strict_json
 from bblove_tax_p2_collect import MAX_BYTES
-from bblove_treaty_collect import legacy_multilateral_failure
+from bblove_treaty_collect import LANGUAGES, legacy_multilateral_failure
 
 
 TAG = re.compile(r'extra-[0-9]{8}-r[0-9]+-a[0-9]+(?:-partial)?')
@@ -275,6 +275,59 @@ def plan_discards(out, manifest, targets, broken):
     return records
 
 
+def common_originals(local, remote, target):
+    # Derive paths from validated catalogs, never from keys in the receipt file.
+    for sid in local.ids.keys() & remote.ids.keys():
+        if target == 'trty':
+            if local.ids[sid][3] != remote.ids[sid][3]:
+                continue
+            for lang in LANGUAGES:
+                if lang not in local.outcomes(sid) and lang not in remote.outcomes(sid):
+                    cached = local.raw_path(sid, lang)
+                    yield sid, lang, f'{sid}/{cached.name}', cached, remote.raw_path(sid, lang)
+        elif sid not in local.errors and sid not in remote.errors:
+            yield sid, None, sid, local.raw_path(sid), remote.raw_path(sid)
+
+
+def merge_reviews(out, stage, target, replace_target):
+    """Keep the winning catalog and its counters. Compare only overlapping receipts."""
+    receipt = Path(target) / 'review.json'
+    if not (out / receipt).is_file() or not (stage / receipt).is_file():
+        return []
+    cache = strict_json((out / receipt).read_bytes())
+    release = strict_json((stage / receipt).read_bytes())
+    winning = release if replace_target else cache
+    local, remote = open_checkpoint(out, target), open_checkpoint(stage, target)
+    updates = []
+    changed = False
+    for sid, lang, key, cached, incoming in common_originals(local, remote, target):
+        local_day = cache.get('dates', {}).get(key)
+        remote_day = release.get('dates', {}).get(key)
+        if not local_day or not remote_day:
+            continue
+        prefer_release = canonical_day(remote_day) > canonical_day(local_day)
+        if prefer_release == replace_target or not cached.is_file() or not incoming.is_file():
+            continue
+        if local.out.is_symlink() or cached.is_symlink() or not cached.resolve().is_relative_to(local.out.resolve()):
+            raise ValueError('EXTRA_CHECKPOINT_RAW_INVALID')
+        if replace_target:
+            if cached.read_bytes() != incoming.read_bytes():
+                if target == 'trty':
+                    raw, _ = local.read_language(sid, lang)
+                else:
+                    raw, _ = local.read(key)
+                write_raw(incoming, raw)
+        else:
+            updates.append(incoming.relative_to(stage))
+        winning['dates'][key] = max(local_day, remote_day)
+        changed = True
+    if changed:
+        save(stage / receipt, winning)
+        if not replace_target:
+            updates.append(receipt)
+    return updates
+
+
 def install_checkpoints(out, stage, replacements, records):
     if not replacements:
         return
@@ -282,12 +335,13 @@ def install_checkpoints(out, stage, replacements, records):
     # Keep the originals on the same filesystem until all renames and the
     # discard receipt have succeeded. A failed write can roll back the batch.
     with ExitStack() as rollback:
-        for target in replacements:
+        for index, target in enumerate(replacements):
             current = out / target
             incoming = stage / target
-            incoming.mkdir(exist_ok=True)
+            if target in TARGETS:
+                incoming.mkdir(exist_ok=True)
             if current.exists() or current.is_symlink():
-                backup = stage / f'{target}.backup'
+                backup = stage / f'{index}.backup'
                 current.replace(backup)
                 rollback.callback(backup.replace, current)
             incoming.replace(current)
@@ -388,7 +442,14 @@ def restore(out, source, tag, verify, summaries, *, classify_release=False):
         else:
             replacements = [target for target in targets
                             if score(open_checkpoint(stage, target), target) > local_scores[target]]
-        install_checkpoints(out, stage, replacements, records)
+        files = []
+        for target in targets:
+            if target not in broken:
+                updates = merge_reviews(out, stage, target, target in replacements)
+                if updates:
+                    sources[target] = f'캐시 + Release {tag}'
+                    files.extend(updates)
+        install_checkpoints(out, stage, replacements + files, records)
         report_discards(broken, records)
         for target in replacements:
             sources[target] = f'Release {tag}'
