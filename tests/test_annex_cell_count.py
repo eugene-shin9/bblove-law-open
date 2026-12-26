@@ -1,6 +1,8 @@
 """Box geometry from the public law collection Release dated 2026-11-24."""
 from pathlib import Path
 import unittest
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from bblove_annex_assets import parse_table, structured_cell_count
 
