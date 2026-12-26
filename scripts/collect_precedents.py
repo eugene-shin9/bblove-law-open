@@ -295,6 +295,9 @@ def should_publish(manifest):
                 and manifest.get('summary_empty_completed_date') == manifest.get('date'))
     refreshed = any(refresh_counts(manifest))
     reconciled = manifest.get('reconciliation', {}).get('date') == manifest.get('date')
+    if manifest.get('collection_targets') == ['decc']:
+        budget = manifest.get('refresh_budget', {})
+        reconciled = budget.get('date') == manifest.get('date') and budget.get('updated', 0) > 0
     return not inc or (inc.get('complete', False) and inc.get('recovery', {}).get('complete', True) and (inc['new_documents'] > 0 or refreshed or reconciled or migrated or inc.get('recovery', {}).get('successes', 0) > 0))
 
 
