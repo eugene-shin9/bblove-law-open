@@ -17,7 +17,7 @@ shared with the current-law collector.
 """
 import argparse
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -458,7 +458,7 @@ def discard_unrecorded(out, manifest):
                 file.unlink()
 
 
-def verify_cache(out, manifest):
+def verify_cache(out, manifest, empty=None):
     """Check the entire inventory before any network request or SQL build."""
     if manifest.get('schema') != SCHEMA:
         raise ValueError('MANIFEST_SCHEMA_INVALID')
@@ -562,7 +562,9 @@ def verify_cache(out, manifest):
         if 'sha256' in e and e['path'] not in (f"summaries/{e['target']}/{e['id']}.json", f"summaries/{e['target']}/{e['id']}-r{e['sha256']}.json"):
             raise ValueError('CACHE_PATH_INVALID')
         if e['status'] == 'SUCCESS':
-            validated(e['row'], strict_json((out / e['path']).read_bytes()), e['target'], e['kind'])
+            result = validated(e['row'], strict_json((out / e['path']).read_bytes()), e['target'], e['kind'])
+            if empty is not None and empty_tax_detail(e, result):
+                empty.append(e)
     if set(listed_rows) != seen:
         raise ValueError('CACHE_CATALOG_DOCUMENT_MISMATCH')
 
@@ -642,7 +644,7 @@ def check_summary(client, raw):
         raise ValueError('CREDENTIAL_BEARING_SUMMARY')
 
 
-def store_entry(client, out, entry, date, check_budget=lambda: None):
+def store_entry(client, out, entry, date, check_budget=lambda: None, *, single=False):
     """Fetch (detail kind) or take (listing kind) one summary and write it; returns its bytes."""
     target, sid = entry['target'], entry['id']
     # Entry-level checks and the date gate cost no request.
@@ -652,7 +654,8 @@ def store_entry(client, out, entry, date, check_budget=lambda: None):
         raw = listing_bytes(entry['row'])
     else:
         check_budget()
-        doc, raw = client.get('lawService.do', dict(target=target, ID=sid), original=True)
+        options = {'attempts': 1} if single else {}
+        doc, raw = client.get('lawService.do', dict(target=target, ID=sid), original=True, **options)
         if target == 'decc' and not_found(doc):
             raise ValueError('DETAIL_NOT_FOUND')
         if not_found(doc):
@@ -691,6 +694,7 @@ def recover_transient(client, out, manifest, date, check_budget, checkpoint, lim
         eligible = []
         for entry in manifest['documents']:
             if (entry['target'] not in targets or entry['status'] != 'FAILED' or entry.get('reason') in PERMANENT_FAILURES
+                    or (targets == ('decc',) and 'refresh_row' in entry)
                     or entry.get('frozen') or entry.get('attempts', 0) >= MAX_TRANSIENT_ATTEMPTS):
                 continue
             if entry.get('reason') == 'DATE_IN_FUTURE' and row_date(entry['row'], entry['target']) > date:
@@ -703,13 +707,17 @@ def recover_transient(client, out, manifest, date, check_budget, checkpoint, lim
     while recovery['cursor'] < len(recovery['queue']):
         check_budget()
         entry = indexed[tuple(recovery['queue'][recovery['cursor']])]
-        if entry['status'] == 'FAILED' and entry['target'] in targets:
+        if (entry['status'] == 'FAILED' and entry['target'] in targets
+                and not (targets == ('decc',) and 'refresh_row' in entry)):
             candidate = dict(entry)
             try:
                 # Validate in isolation: a failed refresh must not overwrite the old cache.
                 with tempfile.TemporaryDirectory() as folder:
                     raw = store_entry(client, Path(folder), candidate, date, check_budget)
-                    validated(candidate['row'], strict_json(raw), candidate['target'], candidate['kind'])
+                    result = validated(candidate['row'], strict_json(raw), candidate['target'], candidate['kind'])
+                if empty_tax_detail(candidate, result):
+                    candidate.update(empty_since=date, empty_checked=date)
+                    candidate['empty_next'] = next_tax_check(candidate, datetime.strptime(date, '%Y%m%d'))
                 candidate['sha256'] = put_bytes(out, candidate['path'], raw)
                 candidate.update(status='SUCCESS')
                 candidate.pop('reason', None)
@@ -744,11 +752,22 @@ def finish_reconciliation(out, manifest, date, targets):
             for row in strict_json((out / p['path']).read_bytes())['rows']:
                 current[identifier(row, target)] = row
         old = {e['id']: e for e in manifest['documents'] if e['target'] == target and e.get('round', 0) < inc['round']}
-        changed = sorted(sid for sid in current.keys() & old.keys() if current[sid] != old[sid]['row'])
-        for entry in old.values():
-            entry.pop('refresh_row', None)
-        for sid in changed:
-            old[sid]['refresh_row'] = current[sid]
+        changed = {sid for sid in current.keys() & old.keys() if current[sid] != old[sid]['row']}
+        if target == 'decc' and len(changed) * 20 > len(old):
+            report['mass_change'] = len(changed)
+            if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+                with open(dest, 'a', encoding='utf-8') as stream:
+                    print('DECC_MASS_CHANGE', len(changed), file=stream)
+        else:
+            for sid, entry in old.items():
+                replacement = current[sid] if sid in changed else None
+                if target == 'decc' and replacement != entry.get('refresh_row'):
+                    entry.pop('refresh_failures', None)
+                    entry.pop('refresh_error', None)
+                if replacement is None:
+                    entry.pop('refresh_row', None)
+                else:
+                    entry['refresh_row'] = replacement
         report['catalogs'][target] = {'new_missing': len(current.keys() - old.keys()),
             'disappeared': len(old.keys() - current.keys()), 'metadata_changed': len(changed),
             'list_calls': len(pages)}
@@ -910,6 +929,119 @@ def refresh_changed(client, out, manifest, date, check_budget, checkpoint, limit
             checkpoint(force=True)
 
 
+def empty_tax_detail(entry, value):
+    return (entry['target'] == 'ttSpecialDecc' and entry['kind'] == 'detail'
+            and value['title'].endswith('결정(사건명 미제공)') and not value['summary'])
+
+
+def next_tax_check(entry, day):
+    if 'empty_since' in entry:
+        first = datetime.strptime(entry['empty_since'], '%Y%m%d')
+        age = (day - first).days
+        offset = next((n for n in (1, 3, 7, 14, 30) if n > age), None)
+        if offset is None:
+            offset = 30 + ((age - 30) // 90 + 1) * 90
+        return (first + timedelta(days=offset)).strftime('%Y%m%d')
+    return (day + timedelta(days=90)).strftime('%Y%m%d')
+
+
+def optional_details(client, out, manifest, date, check_budget, checkpoint, entries, committee, limit):
+    """Spend spare calls only. Reserve one attempt before each single-shot request."""
+    day = datetime.strptime(date, '%Y%m%d')
+    if committee:
+        # Keep earlier queued rows on hold until a new full comparison clears the alarm.
+        if manifest.get('reconciliation', {}).get('mass_change'):
+            return
+        entries = sorted((e for e in entries if 'refresh_row' in e),
+                         key=lambda e: e['status'] == 'FAILED')
+        limit = min(limit, precedent_daily_ceiling(day) // 10)
+        key = 'refresh_budget'
+    else:
+        limit, key = 50, 'empty_budget'
+    ledger = manifest.get(key, {})
+    if ledger.get('date') != date:
+        ledger = manifest[key] = dict(date=date, attempts=0)
+    for entry in entries:
+        if ledger['attempts'] >= limit:
+            break
+        if entry.get('refresh_attempt_date') == date:
+            continue
+        if committee:
+            if entry['status'] not in ('SUCCESS', 'FAILED') or entry.get('refresh_failures', 0) >= 3:
+                continue
+        elif (entry['status'] != 'SUCCESS' or entry.get('empty_next', date) > date
+              or entry.get('empty_checked') == date):
+            continue
+        row = entry.get('refresh_row', entry['row']) if committee else entry['row']
+        candidate = dict(entry, row=row)
+        before = client.calls
+        marker = 'refresh_attempt_date' if committee else 'empty_checked'
+        previous = entry.get(marker)
+
+        def reserve():
+            check_budget()
+            daily = getattr(client, 'daily', None)
+            if daily and daily.effective_limit(now().date()) - daily.report() <= 1:
+                raise CollectionPaused(DAILY_CALL_CAP)
+            ledger['attempts'] += 1
+            entry[marker] = date
+            checkpoint(force=True)
+
+        try:
+            with tempfile.TemporaryDirectory() as stage:
+                raw = store_entry(client, Path(stage), candidate, date, reserve, single=True)
+                if candidate['kind'] != 'detail':
+                    raise ValueError('DETAIL_NOT_FOUND')
+                value = validated(row, strict_json(raw), entry['target'], 'detail')
+        except DailyLedgerError:
+            raise
+        except Exception as exc:
+            if client.calls == before and entry.get(marker) == date:
+                ledger['attempts'] -= 1
+                entry.pop(marker)
+                if previous:
+                    entry[marker] = previous
+            if isinstance(exc, CollectionPaused) or str(exc) in BUDGET_REASONS:
+                break
+            if committee:
+                entry['refresh_error'] = 'REFRESH_VALIDATION_OR_REQUEST_FAILED'
+                entry['refresh_failures'] = entry.get('refresh_failures', 0) + 1
+            else:
+                entry['empty_failures'] = entry.get('empty_failures', 0) + 1
+                if entry['empty_failures'] >= 3:
+                    entry.pop('empty_failures')
+                    entry['empty_next'] = next_tax_check(entry, day)
+            continue
+        if not committee:
+            entry.pop('empty_failures', None)
+            if empty_tax_detail(candidate, value):
+                entry['empty_next'] = next_tax_check(entry, day)
+                continue
+            ledger['filled'] = ledger.get('filled', 0) + 1
+            for field in ('empty_since', 'empty_next', 'empty_checked'):
+                entry.pop(field, None)
+        old_path, old_hash = entry.get('path'), entry.get('sha256')
+        sha = digest(raw)
+        path = f"summaries/{entry['target']}/{entry['id']}-r{sha}.json"
+        put_bytes(out, path, raw)
+        entry.update(row=row, path=path, sha256=sha)
+        if committee:
+            ledger['updated'] = ledger.get('updated', 0) + 1
+            entry['status'] = 'SUCCESS'
+            for field in ('refresh_row', 'refresh_error', 'refresh_failures', 'reason', 'attempts', 'frozen'):
+                entry.pop(field, None)
+        elif sha != old_hash:
+            manifest['date'] = date
+            manifest.setdefault('reconciliation', {}).setdefault('changed', []).append(
+                dict(target=entry['target'], id=entry['id'], old_sha256=old_hash, sha256=sha, date=date))
+        checkpoint(force=True)
+        if old_path and old_path != path:
+            (out / old_path).unlink(missing_ok=True)
+    if not committee and (dest := os.getenv('GITHUB_STEP_SUMMARY')):
+        with open(dest, 'a', encoding='utf-8') as stream:
+            print(f"조세심판 빈 상세 대상 {len(entries)} · 오늘 재조회 {ledger['attempts']} · 보완 {ledger.get('filled', 0)}", file=stream)
+
+
 def reset_increment(out, m, target):
     catalogs = m['catalogs']
     inc = m['incremental']
@@ -1035,7 +1167,8 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
     try:
         if checkpoint.exists():
             discard_unrecorded(out, manifest)
-        verify_cache(out, manifest)
+        empty = []
+        verify_cache(out, manifest, empty)
         manifest.pop('stop_reason', None)
         # Only the producer (incremental=True) re-collects old SUMMARY_EMPTY failures; a consumer keeps the
         # received collection as it is and waits for the next public release.
@@ -1210,13 +1343,15 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                 checkpoint_now(force=state['complete'])
         if (active_inc and read_catalog) or 'last_catalog_date' not in manifest:
             manifest['last_catalog_date'] = date
-        if active_inc and inc.get('full_scan') and not inc.get('reconciled'):
+        committee = targets == ('decc',)
+        exhaustive = active_inc and committee and state['complete'] and len(round_seen) == state['total']
+        if active_inc and (inc.get('full_scan') or exhaustive) and not inc.get('reconciled'):
             finish_reconciliation(out, manifest, date, targets)
             inc['reconciled'] = True
             checkpoint_now(force=True)
         if reconcile:
             return True  # Listing-only: PENDING/new and refresh queues are consumed next run.
-        if incremental:
+        if incremental and not committee:
             refresh_changed(client, out, manifest, date, check_budget, checkpoint_now, refresh_limit)
         entries = [e for e in manifest['documents'] if e['target'] in targets]
         entries.sort(key=lambda e: e['target'] == 'decc')
@@ -1240,6 +1375,10 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
                 result = validated(entry['row'], strict_json(raw), target, entry['kind'])
                 entry.update(status='SUCCESS')
                 entry.pop('reason', None)
+                if incremental and empty_tax_detail(entry, result):
+                    entry.update(empty_since=date, empty_checked=date)
+                    entry['empty_next'] = next_tax_check(entry, datetime.strptime(date, '%Y%m%d'))
+                    empty.append(entry)
                 if account:
                     account(entry, result)
             except (CollectionPaused, DailyLedgerError):
@@ -1266,6 +1405,10 @@ def collect(client, out, date, scope='all', stop=None, account=None, clock=time.
         if (incremental and requested_retry == 'transient' and inc and inc.get('complete')
                 and not any(e['status'] == 'PENDING' for e in entries)):
             recover_transient(client, out, manifest, date, check_budget, checkpoint_now, transient_limit, targets)
+        if (incremental and (committee or 'ttSpecialDecc' in targets)
+                and not any(e['status'] == 'PENDING' for e in entries)):
+            optional_details(client, out, manifest, date, check_budget, checkpoint_now,
+                             entries if committee else empty, committee, refresh_limit)
         manifest.update(status='COMPLETE' if all(e['status'] in ('SUCCESS', 'SKIPPED') for e in entries)
                         else 'INCOMPLETE', updated_at=stamp(), api_calls=client.calls)
         checkpoint_now(force=True)
