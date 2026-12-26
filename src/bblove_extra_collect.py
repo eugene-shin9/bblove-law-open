@@ -2,7 +2,9 @@
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+import hashlib
 from html import unescape
+import json
 import os
 import re
 from string import punctuation
@@ -164,10 +166,15 @@ def numeric_count(value):
 
 
 def iso_date(value):
-    if not isinstance(value, str) or not re.fullmatch(r'(?:[0-9]{8}|[0-9]{4}\.[0-9]{2}\.[0-9]{2})', value):
+    value = value.strip(' ') if isinstance(value, str) else ''
+    if match := re.fullmatch(r'([0-9]{4})([./-]) ?([0-9]{1,2})\2 ?([0-9]{1,2})(\.?)', value):
+        if match[5] and match[2] != '.':
+            raise ValueError('EXTRA_DATE_INVALID')
+        value = match[1] + match[3].zfill(2) + match[4].zfill(2)
+    if not re.fullmatch('[0-9]{8}', value):
         raise ValueError('EXTRA_DATE_INVALID')
     try:
-        return date.fromisoformat(value.replace('.', '')).isoformat()
+        return date.fromisoformat(value).isoformat()
     except ValueError:
         raise ValueError('EXTRA_DATE_INVALID') from None
 
@@ -240,7 +247,12 @@ def safe_number(value):
     return value
 
 
-def list_page(doc, schema, stats, *, known=None, numbers=None):
+def invalid_key(row):
+    # No usable serial. Keep only a fingerprint, independent of key order and page shifts.
+    return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+
+
+def list_page(doc, schema, stats, *, known=None, numbers=None, invalid=None):
     root = object_at(doc, schema.list_root)
     total = numeric_count(root.get('totalCnt'))
     rows = root.get(schema.rows, [])
@@ -255,6 +267,8 @@ def list_page(doc, schema, stats, *, known=None, numbers=None):
             try:
                 key_id = serial(row.get(schema.serial))
             except ValueError:
+                if invalid is not None:
+                    invalid[invalid_key(row)] += 1
                 stats['list_serial_invalid'] += 1
                 continue
             if key_id in known:
@@ -275,6 +289,8 @@ def list_page(doc, schema, stats, *, known=None, numbers=None):
         try:
             sid = serial(row.get(schema.serial))
         except ValueError:
+            if invalid is not None:
+                invalid[invalid_key(row)] += 1
             stats['list_serial_invalid'] += 1
             continue
         if numbers is not None:
@@ -313,12 +329,132 @@ def strings(node):
 
 def pii_rules(value):
     decoded = unescape(value)
-    return gate({'value': value, 'decoded': decoded, 'visible': re.sub(r'<[^<>]*>', '', decoded)})
+    # Identical decoded and visible strings give the same set of matches.
+    forms = dict.fromkeys((value, decoded, re.sub(r'<[^<>]*>', '', decoded)))
+    return gate({str(i): form for i, form in enumerate(forms)})
 
 
 def contains_pii(doc):
     # Scan all source strings, including keys and fields outside the normalized projection.
     return any(pii_rules(value) for value in strings(doc))
+
+
+class Review:
+    """Keep receipt dates separate from failure retries and publication counters."""
+
+    def __init__(self, folder, day):
+        self.path = folder / 'review.json'
+        self.day = day.isoformat()
+        self.state = strict_json(self.path.read_bytes()) if self.path.exists() else {}
+        self.dates = self.state.setdefault('dates', {})
+        if not isinstance(self.dates, dict):
+            raise ValueError('EXTRA_CHECKPOINT_INVALID')
+        for checked in self.dates.values():
+            canonical_day(checked)
+        if self.state.get('day') != self.day:
+            self.state.update(day=self.day, calls=0, changed=0, failures={}, streak=0)
+        if any(type(self.state.get(key)) is not int or self.state[key] < 0
+               for key in ('calls', 'changed', 'streak')):
+            raise ValueError('EXTRA_CHECKPOINT_INVALID')
+        self.cutoff = day.toordinal() - 28
+
+    def due(self, key, fallback=None):
+        checked = self.dates.get(key, fallback)
+        return not checked or date.fromisoformat(checked).toordinal() <= self.cutoff
+
+    def save(self):
+        save_manifest(self.path, self.state)
+
+    def check(self, client, key, path, params, fields, attempts):
+        state = self.state
+        state['calls'] += 1
+        self.save()  # Reserve one attempt before I/O, shared across restarts.
+        reason = None
+        before = client.calls if attempts is not None else 0
+        try:
+            try:
+                _, raw = client.get('lawService.do', params, original=True, attempts=1)
+            finally:
+                if attempts is not None:
+                    attempts[params['target']]['detail'] += client.calls - before
+            old = strict_json(path.read_bytes())
+            doc = strict_json(raw)
+            if contains_pii(doc):
+                reason = 'PRIVACY'
+            elif any(a.strip() and not b.strip() for a, b in zip(fields(old), fields(doc), strict=True)):
+                reason = 'BODY_LOSS'
+            elif doc != old:
+                save(self.path.parent.parent / 'unpublished.json', True)
+                write_raw(path, raw)
+                state['changed'] += 1
+        except (ValueError, RecursionError, OSError) as exc:
+            if budget_reason(exc):
+                state['calls'] -= 1
+                self.save()
+                return False
+            reason = 'BODY_LOSS' if str(exc) == 'EXTRA_DETAIL_FIELDS_EMPTY' else 'REQUEST_OR_VALIDATION'
+        self.dates[key] = self.day
+        state['streak'] = state['streak'] + 1 if reason else 0
+        if reason:
+            failures = state['failures']
+            failures[reason] = failures.get(reason, 0) + 1
+        self.save()
+        return True
+
+    def report(self, target, remaining):
+        state = self.state
+        if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+            with open(dest, 'a', encoding='utf-8') as stream:
+                print(target, 'review', state['calls'], 'changed', state['changed'],
+                      'failures', state['failures'], 'remaining', remaining, file=stream)
+                if state['calls'] >= 50 and state['changed'] * 5 > state['calls']:
+                    print(target, 'REVIEW_HIGH_CHANGE', file=stream)
+                if state['failures'].get('PRIVACY'):
+                    print(target, 'REVIEW_PRIVACY', file=stream)
+
+
+def review_queue(catalogs, day, *, schedule=False):
+    reviews = {target: Review(cp.out, day) for target, cp in catalogs.items()}
+    left = extra_daily_ceiling(day) // 5 - sum(r.state['calls'] for r in reviews.values())
+    queue = []
+    for target, cp in catalogs.items():
+        review = reviews[target]
+        for sid, listed in cp.ids.items():
+            if not review.due(sid) or not cp.raw_path(sid).is_file():
+                continue
+            if schedule:
+                if left > 0 and review.state['streak'] < 10:
+                    return True
+                break
+            checked = review.dates.get(sid, '')
+            blank = False
+            if not checked:
+                key = '전문' if target == 'detc' else '회답'
+                raw = strict_json(cp.raw_path(sid).read_bytes())
+                blank = not normalize(raw, target, sid)['body'][key].strip()
+            queue.append((checked, not blank, -int((listed or '0').replace('-', '')), target, sid))
+    if schedule:
+        return False
+    return reviews, left, sorted(queue)
+
+
+def review_received(client, catalogs, day, attempts=None):
+    reviews, left, queue = review_queue(catalogs, day)
+    remaining = Counter(target for *_, target, sid in queue)
+    for *_, target, sid in queue:
+        if left <= 0:
+            break
+        review = reviews[target]
+        if review.state['streak'] >= 10:
+            continue
+        params = {'target': target, 'ID': sid}
+        if not review.check(client, sid, catalogs[target].raw_path(sid), params,
+                            lambda doc: normalize(doc, target, sid)['body'].values(), attempts):
+            break
+        remaining[target] -= 1
+        left -= 1
+    for target, review in reviews.items():
+        review.report(target, remaining[target])
 
 
 class Checkpoint:
@@ -334,6 +470,9 @@ class Checkpoint:
         if self.catalog_path.exists():
             catalog = strict_json(self.catalog_path.read_bytes())
             self.total, self.page, self.ids = (catalog[k] for k in ('total', 'page', 'ids'))
+        self.front = catalog.get('front', 1)
+        if type(self.front) is not int or self.front < 1:
+            raise ValueError('EXTRA_CHECKPOINT_INVALID')
         self.numbers = catalog.get('numbers', {})
         self.backfill = catalog.get('backfill', int(bool(self.ids)))
         if (not isinstance(self.numbers, dict) or self.numbers.keys() - self.ids.keys()
@@ -341,6 +480,13 @@ class Checkpoint:
                 or type(self.backfill) is not int or self.backfill < 0):
             raise ValueError('EXTRA_CHECKPOINT_INVALID')
         self.stats = read_diagnostics(catalog)
+        invalid = catalog.get('invalid_rows', {})
+        if (not isinstance(invalid, dict)
+                or any(not re.fullmatch('[a-f0-9]{64}', key) or type(n) is not int or n < 1
+                       for key, n in invalid.items())
+                or sum(invalid.values()) > self.stats['list_serial_invalid']):
+            raise ValueError('EXTRA_CHECKPOINT_INVALID')
+        self.invalid_rows = Counter(invalid)
         self.refresh = dict(catalog_checked=None, catalog_new_ids=0, catalog_observed_total=None)
         self.scan_day, self.pages, self.cursor = None, 0, 1
         if 'refresh' in catalog:
@@ -406,7 +552,9 @@ class Checkpoint:
     def save_catalog(self, **pending):
         if self.scan_day:
             pending['refresh'] = dict(self.refresh, day=self.scan_day, pages=self.pages, cursor=self.cursor)
-        save_manifest(self.catalog_path, {'total': self.total, 'page': self.page, 'ids': self.ids,
+        if self.invalid_rows:
+            pending['invalid_rows'] = dict(self.invalid_rows)
+        save_manifest(self.catalog_path, {'front': self.front, 'total': self.total, 'page': self.page, 'ids': self.ids,
                                           'numbers': self.numbers, 'backfill': self.backfill,
                                           **self.stats, **pending})
         self.pending_detail = pending.get('pending_detail_date_missing')
@@ -527,7 +675,8 @@ class Checkpoint:
             doc, _ = client.get('lawSearch.do', {'target': self.target, 'sort': schema.sort,
                                                 'page': self.page, 'display': PAGE_SIZE})
             stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
-            total, row_count, entries = list_page(doc, schema, stats, numbers=self.numbers)
+            total, row_count, entries = list_page(doc, schema, stats, numbers=self.numbers,
+                                                  invalid=self.invalid_rows)
             expected = min(PAGE_SIZE, total - self.catalog_rows)
             new = dict(entries)
             if ((self.total is not None and self.total != total) or row_count != expected
@@ -544,37 +693,58 @@ class Checkpoint:
 
     def refresh_catalog(self, client, day):
         today = day.isoformat()
-        if not self.listed or self.refresh['catalog_checked'] == today:
+        if not self.listed:
             return
         if self.scan_day != today:
-            if self.refresh['catalog_checked'] == self.scan_day:
-                self.cursor = 1
             self.scan_day, self.pages = today, 0
             self.refresh['catalog_new_ids'] = 0
         schema = SCHEMAS[self.target]
-        while self.pages < 5:
-            # Reserve before I/O. Retry the same offset after an interrupted request.
-            self.pages += 1
+        while True:
+            deep = self.refresh['catalog_checked'] == today
+            if deep:
+                if self.pages >= 5:
+                    return
+                number = max(2, self.cursor)
+                if (number - 1) * PAGE_SIZE >= (self.refresh['catalog_observed_total'] or 0):
+                    self.cursor, self.pages = 2, 5
+                    self.save_catalog()
+                    return
+                self.pages += 1
+            else:
+                number = self.front
             self.save_catalog()
             doc, _ = client.get('lawSearch.do', {'target': self.target, 'sort': schema.sort,
-                                                'page': self.cursor, 'display': PAGE_SIZE}, attempts=1)
+                                                'page': number, 'display': PAGE_SIZE}, attempts=1)
             stats = dict(self.stats, list_date_shapes=dict(self.stats['list_date_shapes']))
-            observed, count, entries = list_page(doc, schema, stats, known=set(self.ids), numbers=self.numbers)
+            invalid = Counter()
+            observed, _, entries = list_page(doc, schema, stats, known=set(self.ids),
+                                             numbers=self.numbers, invalid=invalid)
             if observed * 2 < len(self.ids):
                 raise ValueError('EXTRA_CATALOG_TOTAL_MISMATCH')
             self.ids.update(entries)
+            # Known serials were skipped. Count identical malformed rows at most
+            # as often as they occurred together, even across front and deep scans.
+            self.invalid_rows |= invalid
+            stats['list_serial_invalid'] = max(self.stats['list_serial_invalid'], sum(self.invalid_rows.values()))
+            if deep:
+                for key in ('list_date_invalid', 'list_date_shapes'):
+                    stats[key] = self.stats[key]
             self.stats = stats
             self.total = self.catalog_rows
             self.page = 1 + (self.total + PAGE_SIZE - 1) // PAGE_SIZE
             self.refresh['catalog_observed_total'] = observed
             self.refresh['catalog_new_ids'] += len(entries)
-            self.cursor += 1
-            if ((self.cursor - 1) * PAGE_SIZE >= observed
-                    or (not entries and observed <= self.total and (count or self.cursor > 2))):
+            end = number * PAGE_SIZE >= observed
+            if deep:
+                self.cursor = 2 if end else number + 1
+                if end:
+                    self.pages = 5
+            elif end or not entries:
+                self.front = 1
                 self.refresh['catalog_checked'] = today
+            else:
+                self.front += 1
             self.save_catalog()
-            if self.refresh['catalog_checked'] == today:
-                break
 
     def fill_numbers(self, client):
         schema = SCHEMAS[self.target]
@@ -612,6 +782,13 @@ class Checkpoint:
         return len(self.empty_attempts)
 
     def fetch_details(self, client, day, run):
+        review = Review(self.out, day)
+        try:
+            self._fetch_details(client, day, run, review)
+        finally:
+            review.save()
+
+    def _fetch_details(self, client, day, run, receipts):
         # A legacy release has raw documents but no source catalog or outcome IDs.
         # Reconcile the recovered documents against the new list before spending detail calls.
         raw_dir = self.out / 'raw'
@@ -700,6 +877,7 @@ class Checkpoint:
                 elif sid == self.pending_detail:
                     self.save_catalog()
                 write_raw(self.raw_path(sid), raw)
+                receipts.dates[sid] = day
                 if recheck:
                     shape = 'received'
                     if self.target == 'detc':
@@ -744,6 +922,7 @@ def open_checkpoint(out, target):
 
 def collect(client, out, day=None, *, attempts=None, stopped=None, results=None):
     day = collection_day() if day is None else day
+    treaty = None
     run = DetailRun()
     if stopped is not None:
         run.stopped = stopped
@@ -768,17 +947,19 @@ def collect(client, out, day=None, *, attempts=None, stopped=None, results=None)
         checkpoint = catalogs.get(target) or open_checkpoint(out, target)
         before = client.metrics() if attempts is not None else None
         if target == 'trty':
+            treaty = checkpoint
             checkpoint.clear_run_error()
         try:
             if target == 'trty' or not checkpoint.listed:
                 checkpoint.fetch_catalog(client)
                 if target != 'trty' and checkpoint.listed:
                     checkpoint.scan_day = day.isoformat()
+                    checkpoint.cursor, checkpoint.pages = 2, 5
                     checkpoint.refresh['catalog_checked'] = checkpoint.scan_day
                     checkpoint.refresh['catalog_observed_total'] = checkpoint.total
                     checkpoint.save_catalog()
             if target == 'trty':
-                checkpoint.fetch_details(client)
+                checkpoint.fetch_details(client, defer_review=True)
             else:
                 checkpoint.fetch_details(client, day, run)
         except (ValueError, RecursionError) as exc:
@@ -811,4 +992,7 @@ def collect(client, out, day=None, *, attempts=None, stopped=None, results=None)
             if before is not None:
                 attempts[target]['list'] += (client.metrics().get('catalog_request_attempts', 0)
                                              - before.get('catalog_request_attempts', 0))
+    review_received(client, catalogs, day, attempts)
+    if treaty:
+        treaty.review_received(client, day, attempts)
     return 'DETAILS_ATTEMPTED'

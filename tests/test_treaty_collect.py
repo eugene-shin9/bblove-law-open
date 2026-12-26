@@ -672,9 +672,9 @@ class TreatyTests(unittest.TestCase):
         other = self.root / 'another'
         self.assertEqual(restore(other, staged, TAG, verify, summaries)['expc'], f'Release {TAG}')
         result, requests = self.run_collect([*query_responses([]), listing('expc', ['1', '2']),
-                                            detail('expc', '1'), listing('detc', [])], out=other)
+                                            detail('expc', '1'), listing('detc', []), detail('expc', '2')], out=other)
         self.assertEqual(result, 'DETAILS_ATTEMPTED')
-        self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['1'])
+        self.assertEqual([r['ID'] for r in requests if 'ID' in r], ['1', '2'])
 
     def test_resume_discards_treaty_error_discovered_only_by_counts(self):
         self.run_collect([*query_responses(['1']), treaty('1', '한글'), treaty('1', 'English'),

@@ -18,7 +18,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve
 from bblove_committee_release import EXCLUSION_HALT_PERCENT, record_bytes
 from bblove_extra_collect import (COLLECTION_SECONDS, RETRYABLE_DETAIL_CODES, SCHEMAS, TARGETS,
                                  ExtraClient, collect, collection_day, extra_daily_ceiling,
-                                 open_checkpoint, safe_number)
+                                 open_checkpoint, safe_number, review_queue)
 from bblove_law_all import (collector_daily_calls, finish_daily_calls,
                             save, stamp, write_outputs)
 from bblove_storage import strict_json
@@ -83,7 +83,8 @@ def publication_counts(rows):
 def package(out, dest, scan_dir):
     rows = summaries(out)
     published = out / 'published.json'
-    if published.exists() and publication_counts(strict_json(published.read_bytes())) == publication_counts(rows):
+    if (published.exists() and not (out / 'unpublished.json').exists()
+            and publication_counts(strict_json(published.read_bytes())) == publication_counts(rows)):
         return
     available = [target for target, row in rows.items() if row['received'] and not row['halted']]
     complete = all(row['complete'] for row in rows.values())
@@ -207,6 +208,8 @@ def next_work_day(out, day):
             if counted_today != requestable:
                 return day
             due = min(due, day + timedelta(days=1))
+    if review_queue({cp.target: cp for cp in checkpoints}, day, schedule=True):
+        return day
     return min(due, day + timedelta(days=1))
 
 
@@ -346,6 +349,7 @@ def main(argv=None):
                 write_outputs(ready='true', complete=str(manifest['complete']).lower())
         else:
             save(args.out / 'published.json', summaries(args.out))
+            (args.out / 'unpublished.json').unlink(missing_ok=True)
     except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError,
             SubprocessError, zipfile.BadZipFile) as exc:
         message = ('RESUME_SOURCE_INVALID' if args.action == 'resume' else
