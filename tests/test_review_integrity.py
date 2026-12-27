@@ -126,15 +126,52 @@ class ReviewIntegrity(unittest.TestCase):
         invalid, missing = second[schema.list_root][schema.rows]
         invalid[schema.serial] = 'invalid'
         missing[schema.title] = ''
+        missing[schema.list_date] = '19.1.1'
         class Pages:
             def get(self, endpoint, params, **kwargs):
                 return (first if params['page'] == 1 else second), None
         for n in range(3):
+            invalid.update(id=n)
+            invalid[schema.title] = str(n)
             cp = ec.Checkpoint(self.cache, target)
             cp.refresh_catalog(Pages(), extra.TODAY + timedelta(days=n))
             row = cp.counts()
             self.assertEqual((row['total'], row['list_serial_invalid'], row['list_row_invalid']), (102, 1, 1))
             self.assertFalse(is_complete(row, False))
+            self.assertEqual(row['list_date_invalid'], 1)
+            self.assertEqual(sum(row['list_date_shapes'].values()), 1)
+
+    def test_treaty_attachment_loss_keeps_receipt_due(self):
+        cp = treaty.TreatyCheckpoint(self.cache)
+        early = '2026-12-05'
+        cp.ids = {'1': ['20200101', '20191231', '양자', early]}
+        path = cp.raw_path('1', 'ko')
+        files = {'첨부파일명': ['a.pdf'], '첨부파일링크': 'link'}
+        extra.law.save(path, treaty.treaty('1', 'body', files))
+        before = path.read_bytes()
+        key = f'1/{path.name}'
+        review = ec.Review(cp.out, date.fromisoformat(early))
+        review.dates[key] = early
+        review.save()
+
+        class Client:
+            def get(self, *args, **kwargs):
+                return None, json.dumps(treaty.treaty('1', 'body', response)).encode()
+
+        for week, response in enumerate((None, {'첨부파일명': 'a.pdf'}, dict(files, 첨부파일명=[' ']),
+                                         dict(files, 첨부파일링크=['new', 1]), 42)):
+            day = date(2027, 1, 2) + timedelta(weeks=week)
+            cp.review_received(Client(), day)
+            cp.review_received(Client(), day)
+            review = ec.Review(cp.out, day)
+            self.assertEqual(review.state['failures'], {'BODY_LOSS': 1})
+            self.assertEqual(review.dates[key], early)
+            self.assertEqual(path.read_bytes(), before)
+        response = {'첨부파일명': 'b.pdf', '첨부파일링크': ['new']}
+        day += timedelta(weeks=1)
+        cp.review_received(Client(), day)
+        self.assertEqual(ec.Review(cp.out, day).dates[key], day.isoformat())
+        self.assertEqual(json.loads(path.read_bytes())[treaty.ROOT]['첨부파일'], response)
 
     def test_failed_receipt_install_rolls_back_original(self):
         self.seed(self.cache, 'expc', {'1': '2026-12-01'})

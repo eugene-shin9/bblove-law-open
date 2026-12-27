@@ -118,6 +118,21 @@ def attachment_list(row, key):
     return [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
 
 
+def review_fields(doc, sid):
+    record = language_record(doc, sid)
+    # Normalization drops malformed attachments. Never accept a partial parse.
+    files = next(iter(doc.values())).get('첨부파일', {})
+    if not isinstance(files, dict):
+        raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
+    for key in ('첨부파일명', '첨부파일링크'):
+        value = files.get(key, [])
+        if not isinstance(value, str) and not (
+                isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
+    attachments = record['attachments']
+    return [record['body'], ' '.join(attachments['names']), ' '.join(attachments['links'])]
+
+
 def language_record(doc, sid):
     root = next(iter(doc), None)
     if len(doc) != 1 or root not in (ROOT, MULTILATERAL_ROOT):
@@ -452,11 +467,12 @@ class TreatyCheckpoint:
             review.report('trty', 0)
             return
         queue = []
+        deferred = set(review.state.get('deferred', []))
         for sid, row in self.ids.items():
             for lang, status in self.statuses(sid).items():
                 path = self.raw_path(sid, lang)
                 key = f'{sid}/{path.name}'
-                if status == 'SUCCESS' and review.due(key, row[3]):
+                if status == 'SUCCESS' and key not in deferred and review.due(key, row[3]):
                     queue.append((review.dates.get(key, row[3]), sid, lang, key))
         remaining = len(queue)
         for _, sid, lang, key in sorted(queue):
@@ -464,7 +480,7 @@ class TreatyCheckpoint:
                 break
             params = {'target': 'trty', 'ID': sid, 'chrClsCd': LANGUAGES[lang]}
             if not review.check(client, key, self.raw_path(sid, lang), params,
-                                lambda doc: [language_record(doc, sid)['body']], attempts):
+                                lambda doc: review_fields(doc, sid), attempts):
                 break
             remaining -= 1
         review.report('trty', remaining)

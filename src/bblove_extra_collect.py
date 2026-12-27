@@ -247,8 +247,11 @@ def safe_number(value):
     return value
 
 
-def invalid_key(row):
-    # No usable serial. Keep only a fingerprint, independent of key order and page shifts.
+def invalid_key(row, schema):
+    # Titles and result positions can change between scans.
+    identity = (row.get(schema.serial), row.get(schema.number))
+    if any(str(value).strip() for value in identity if value is not None):
+        row = identity
     return hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
 
 
@@ -268,7 +271,7 @@ def list_page(doc, schema, stats, *, known=None, numbers=None, invalid=None):
                 key_id = serial(row.get(schema.serial))
             except ValueError:
                 if invalid is not None:
-                    invalid[invalid_key(row)] += 1
+                    invalid[invalid_key(row, schema)] += 1
                 stats['list_serial_invalid'] += 1
                 continue
             if key_id in known:
@@ -290,7 +293,7 @@ def list_page(doc, schema, stats, *, known=None, numbers=None, invalid=None):
             sid = serial(row.get(schema.serial))
         except ValueError:
             if invalid is not None:
-                invalid[invalid_key(row)] += 1
+                invalid[invalid_key(row, schema)] += 1
             stats['list_serial_invalid'] += 1
             continue
         if numbers is not None:
@@ -352,6 +355,7 @@ class Review:
         for checked in self.dates.values():
             canonical_day(checked)
         if self.state.get('day') != self.day:
+            self.state.pop('deferred', None)
             self.state.update(day=self.day, calls=0, changed=0, failures={}, streak=0)
         if any(type(self.state.get(key)) is not int or self.state[key] < 0
                for key in ('calls', 'changed', 'streak')):
@@ -393,7 +397,11 @@ class Review:
                 self.save()
                 return False
             reason = 'BODY_LOSS' if str(exc) == 'EXTRA_DETAIL_FIELDS_EMPTY' else 'REQUEST_OR_VALIDATION'
-        self.dates[key] = self.day
+        # A partial treaty must remain due on the next collection day.
+        if reason == 'BODY_LOSS' and params['target'] == 'trty':
+            state.setdefault('deferred', []).append(key)
+        else:
+            self.dates[key] = self.day
         state['streak'] = state['streak'] + 1 if reason else 0
         if reason:
             failures = state['failures']
@@ -726,9 +734,6 @@ class Checkpoint:
             # as often as they occurred together, even across front and deep scans.
             self.invalid_rows |= invalid
             stats['list_serial_invalid'] = max(self.stats['list_serial_invalid'], sum(self.invalid_rows.values()))
-            if deep:
-                for key in ('list_date_invalid', 'list_date_shapes'):
-                    stats[key] = self.stats[key]
             self.stats = stats
             self.total = self.catalog_rows
             self.page = 1 + (self.total + PAGE_SIZE - 1) // PAGE_SIZE
