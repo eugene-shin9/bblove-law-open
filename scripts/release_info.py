@@ -27,6 +27,8 @@ def build(release_dir, manifest_path, kind):
              for p in sorted(release_dir.iterdir())
              if p.is_file() and p.name not in {'release-info.json', 'SHA256SUMS'}}
     extra = {}
+    if kind == 'mofe-interpretations-raw':
+        extra['excluded_count'] = len(manifest.get('excluded', []))
     if kind == 'precedent-summary-raw':
         import sys
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
@@ -35,7 +37,7 @@ def build(release_dir, manifest_path, kind):
     return {
         **extra,        'format_version': FORMAT_VERSION,
         'kind': kind,
-        'source': 'law.go.kr DRF (법제처 국가법령정보 공동활용)',
+        'source': '재정경제부 세법해석 게시판' if kind == 'mofe-interpretations-raw' else 'law.go.kr DRF (법제처 국가법령정보 공동활용)',
         'collected_date': manifest.get('date'),
         'collection_status': manifest.get('status'),
         'status_counts': manifest.get('status_counts'),

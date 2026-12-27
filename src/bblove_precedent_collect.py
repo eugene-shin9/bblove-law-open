@@ -64,6 +64,7 @@ ID_KEYS = {'decc': ('행정심판재결례일련번호', '행정심판례일련�
            'ttSpecialDecc': ('특별행정심판재결례일련번호',)}
 ERROR_CODES = frozenset(('RECONCILE_REQUIRES_FINISHED_BASE', 'CATALOG_ROOT_INVALID', 'CATALOG_TOTAL_DROPPED', 'CATALOG_COUNT_CHANGED', 'CATALOG_ROW_INVALID',
     'CATALOG_DUPLICATE_ID', 'CATALOG_INCOMPLETE', 'ID_INVALID', 'DATE_FORMAT_INVALID',
+    'CONTROL_CHARACTER',
     'TITLE_MISSING', 'CASE_OR_COURT_INVALID', 'INTERPRETATION_NUMBER_MISSING',
     'LIST_DETAIL_MISMATCH', 'SUMMARY_EMPTY', 'SUMMARY_OBJECT_MISSING', 'NONSCALAR_SUMMARY_FIELD',
     'CACHE_PATH_INVALID_OR_DUPLICATE', 'CACHE_PATH_INVALID', 'CACHE_SHA_MISMATCH',
@@ -81,6 +82,7 @@ PERMANENT_FAILURES = frozenset({
     'SUMMARY_EMPTY',          # Consumers never refetch; the producer re-collects these once (rule_version 2).
     'CASE_OR_COURT_INVALID',  # The stored catalog lacks a usable case number/court.
     'LIST_DETAIL_MISMATCH',   # The source list and detail disagree on identity/date.
+    'CONTROL_CHARACTER',
     'TITLE_MISSING',          # A required source title is absent, not a transport failure.
     'DATE_FORMAT_INVALID',    # A source date is malformed or not a calendar date.
     'TRIBUNAL_NUMBER_INVALID',  # The stored tribunal number is absent or malformed.
@@ -315,8 +317,14 @@ def committee_record(row, sid, day):
                 official_url=committee_url(row, sid))
 
 
+def reject_nul(fields):
+    if any(isinstance(value, str) and '\x00' in value for value in fields.values()):
+        raise ValueError('CONTROL_CHARACTER')
+
+
 def listed(row, target):
     """Entry-level checks of one list row (no request). Never decides the date gate."""
+    reject_nul(row)
     sid, day = identifier(row, target), row_date(row, target)
     if target == 'decc':
         return committee_record(row, sid, day)
@@ -372,6 +380,7 @@ def validated(row, summary, target, kind):
     No date gate here: a decision listed with a future date is held back by collect()
     before any request, and a cache written later must stay valid on every later day.
     """
+    reject_nul(summary)
     base = listed(row, target)
     if target == 'decc' and kind != 'detail':
         raise ValueError('CACHE_KIND_INVALID')
@@ -676,6 +685,7 @@ def store_entry(client, out, entry, date, check_budget=lambda: None, *, single=F
     if target == 'decc' and not page_text(text(strict_json(raw), '재결요지').encode('utf-8')).strip():
         parts = members(raw)
         raw = b'{' + b','.join(v for k, v in parts.items() if k != 'summary_status') + b',"summary_status":"EMPTY_AT_SOURCE"}'
+    reject_nul(strict_json(raw))
     check_summary(client, raw)
     path = f'summaries/{target}/{sid}.json'
     entry.update(path=path, sha256=put_bytes(out, path, raw))
@@ -752,6 +762,16 @@ def finish_reconciliation(out, manifest, date, targets):
             for row in strict_json((out / p['path']).read_bytes())['rows']:
                 current[identifier(row, target)] = row
         old = {e['id']: e for e in manifest['documents'] if e['target'] == target and e.get('round', 0) < inc['round']}
+        added = returned = 0
+        for sid, entry in old.items():
+            if sid in current:
+                returned += entry.pop('absent_since', None) is not None
+            elif 'absent_since' not in entry:
+                entry['absent_since'] = date
+                added += 1
+        if dest := os.getenv('GITHUB_STEP_SUMMARY'):
+            with open(dest, 'a', encoding='utf-8') as stream:
+                print(f'{target} absent={len(old.keys() - current.keys())} added={added} returned={returned}', file=stream)
         changed = {sid for sid in current.keys() & old.keys() if current[sid] != old[sid]['row']}
         if target == 'decc' and len(changed) * 20 > len(old):
             report['mass_change'] = len(changed)
@@ -760,6 +780,8 @@ def finish_reconciliation(out, manifest, date, targets):
                     print('DECC_MASS_CHANGE', len(changed), file=stream)
         else:
             for sid, entry in old.items():
+                if sid not in current:
+                    continue
                 replacement = current[sid] if sid in changed else None
                 if target == 'decc' and replacement != entry.get('refresh_row'):
                     entry.pop('refresh_failures', None)
@@ -1444,7 +1466,7 @@ def fulltext_object(row, raw, fetched_at, credential=''):
     detail = doc.get('PrecService', doc)
     base = validated(row, strict_json(summary_bytes(raw, 'prec')), 'prec', 'detail')
     body = detail.get('판례내용')
-    if not isinstance(body, str) or not body.strip():
+    if not isinstance(body, str) or not body.strip() or '\x00' in body:
         raise ValueError('FULLTEXT_MISSING')
     # Only authentication query values in links may change. Other source HTML is untouched.
     body = re.sub(r'(?i)((?:[?&]|&amp;)OC=)[^\s<>"\'&]*', r'\1[REDACTED]', body)
