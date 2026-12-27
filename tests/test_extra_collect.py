@@ -236,7 +236,7 @@ class Extra(unittest.TestCase):
             self.assertEqual(checkpoint.ids, {'01': None, '02': None, '03': None})
             self.assertEqual(checkpoint.counts()['list_date_invalid'], 3)
 
-            order = ('08', '07', '06', '05', '03', '02', '01')
+            order = ('07', '08', '06', '05', '03', '02', '01')
             resumed = Transport([second, *(detail('detc', sid) for sid in order)])
             with patch('bblove_extra_collect.TARGETS', ('detc',)):
                 self.assertEqual(collect(law.Client(CREDENTIAL, transport=resumed), self.out), 'DETAILS_ATTEMPTED')
@@ -245,13 +245,13 @@ class Extra(unittest.TestCase):
             checkpoint = Checkpoint(self.out, 'detc')
             self.assertTrue(checkpoint.listed)
             self.assertEqual(checkpoint.ids, {
-                '01': None, '02': None, '03': None, '05': None, '06': None, '07': None, '08': '2026-01-08'
+                '01': None, '02': None, '03': None, '05': None, '06': None, '07': '9999-09-09', '08': '2026-01-08'
             })
             counts = checkpoint.counts()
             self.assertEqual((counts['list_row_invalid'], counts['list_serial_invalid']), (1, 1))
             self.assertEqual((counts['received'], counts['remaining']), (7, 1))
             self.assertEqual(counts['list_date_shapes'], {
-                '(빈 값)': 1, '(없음)': 1, '(숫자형)': 1, '99999999': 1, '9999-99-99': 1, '9999._9._9.': 1
+                '(빈 값)': 1, '(없음)': 1, '(숫자형)': 1, '99999999': 1, '9999-99-99': 1
             })
             self.assertEqual(counts['list_date_invalid'], sum(counts['list_date_shapes'].values()))
             Checkpoint(self.out, 'expc').fetch_catalog(law.Client(CREDENTIAL, transport=Transport([listing('expc', [])])))
@@ -946,10 +946,11 @@ class Extra(unittest.TestCase):
                 with patch.object(law, 'now', return_value=datetime.combine(day, time(), law.KST)):
                     collect(client, self.out, day)
                 return transport.list_pages
-            self.assertEqual(run([page, page], TODAY, 2), [1, 1])
+            tail = listing('detc', ['101'], 101)
+            self.assertEqual(run([page, tail, page], TODAY, 3), [1, 2, 1])
             self.assertEqual(summaries(self.out)['detc']['unreceived_blank'], 1)
-            self.assertEqual(run([page, listing('detc', ['101'], 101)], TOMORROW, 3), [1, 2])
-            self.assertEqual(run([page], TOMORROW + timedelta(days=1), 3), [1])
+            self.assertEqual(run([page, tail, tail], TOMORROW, 3), [1, 2, 2])
+            self.assertEqual(run([page, tail], TOMORROW + timedelta(days=1), 3), [1, 2])
         row = package(self.out, self.root / 'release', self.root / 'scan')['targets']['detc']
         self.assertEqual(row['unreceived_blank'], 0)
         self.assertEqual(row['unreceived'][-1]['case_no'], '가-101')
@@ -974,7 +975,7 @@ class Extra(unittest.TestCase):
         run(0, [detail('detc', '3', 전문='', 결정요지='', 판시사항='')])
         run(29, [])
         run(30, [detail('detc', '2'), detail('detc', '1')])
-        run(89, [])
+        run(89, [detail('detc', '1'), detail('detc', '2')])
         run(90, [detail('detc', '3')])
         self.assertEqual(summaries(self.out)['detc']['received'], 3)
 
@@ -1171,26 +1172,26 @@ class Extra(unittest.TestCase):
         self.run_collect([listing('expc', ['1']), detail('expc', '1'), listing('detc', [])], day=TODAY)
         with self.assertRaisesRegex(ValueError, 'EXTRA_CATALOG_TOTAL_MISMATCH'):
             self.scan_pages(TOMORROW, [], 0)
-        self.assertEqual(Checkpoint(self.out, 'expc').pages, 1)
+        self.assertEqual(Checkpoint(self.out, 'expc').pages, 0)
 
     def test_refresh_501_new_ids(self):
         self.run_collect([listing('expc', []), listing('detc', [])], day=TODAY)
         ids = list(map(str, range(1, 502)))
         pages, cp = self.scan_pages(TOMORROW, ids, 501)
-        self.assertEqual((pages, len(cp.ids)), ([1, 2, 3, 4, 5], 500))
+        self.assertEqual((pages, len(cp.ids)), ([1, 2, 3, 4, 5, 6, 2, 3, 4, 5, 6], 501))
         self.assertEqual(self.scan_pages(TOMORROW, ids, 501)[0], [])
         day = TOMORROW + timedelta(days=1)
         pages, cp = self.scan_pages(day, ids, 501)
-        self.assertEqual((pages, set(cp.ids), cp.refresh['catalog_checked']), ([6], set(ids), day.isoformat()))
+        self.assertEqual((pages, set(cp.ids), cp.refresh['catalog_checked']), ([1, 2, 3, 4, 5, 6], set(ids), day.isoformat()))
 
     def test_refresh_duplicate_tail_and_new_head(self):
         self.run_collect([listing('expc', ['1']), detail('expc', '1'), listing('detc', [])], day=TODAY)
         ids = ['1'] * 501
-        self.assertEqual(self.scan_pages(TOMORROW, ids, 501)[0], [1, 2, 3, 4, 5])
+        self.assertEqual(self.scan_pages(TOMORROW, ids, 501)[0], [1, 2, 3, 4, 5, 6])
         ids.insert(0, '2')
         day = TOMORROW + timedelta(days=1)
         pages, cp = self.scan_pages(day, ids, 502)
-        self.assertEqual((pages, set(cp.ids), cp.refresh['catalog_observed_total']), ([6], {'1'}, 502))
+        self.assertEqual((pages, set(cp.ids), cp.refresh['catalog_observed_total']), ([1, 2, 2, 3, 4, 5, 6], {'1', '2'}, 502))
         self.assertEqual(cp.refresh['catalog_checked'], day.isoformat())
         pages, cp = self.scan_pages(day + timedelta(days=1), ids, 502)
         self.assertEqual((pages[0], set(cp.ids)), (1, {'1', '2'}))
@@ -1210,10 +1211,10 @@ class Extra(unittest.TestCase):
         for _ in range(2):
             with self.assertRaises(ValueError):
                 self.run_collect([listing('expc', ['01'], 501), {}], day=TOMORROW)
-        _, calls = self.run_collect([listing('expc', ['01'], 501), listing('detc', [])], day=TOMORROW)
-        self.assertEqual(len(calls), 2)
+        _, calls = self.run_collect([*[listing('expc', ['01'], 501)] * 2, listing('detc', [])], day=TOMORROW)
+        self.assertEqual(len(calls), 3)
         cp = Checkpoint(self.out, 'expc')
-        self.assertEqual((cp.pages, cp.refresh['catalog_checked']), (5, TODAY.isoformat()))
+        self.assertEqual((cp.pages, cp.refresh['catalog_checked']), (5, TOMORROW.isoformat()))
         _, calls = self.run_collect([listing('expc', ['02'], 2), listing('detc', []), detail('expc', '02')],
                                     day=TOMORROW + timedelta(days=1))
         self.assertEqual(calls[-1][2], '02')

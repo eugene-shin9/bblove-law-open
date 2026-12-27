@@ -5,7 +5,7 @@ import os
 import re
 from shutil import rmtree
 
-from bblove_extra_collect import numeric_count, object_at, pii_rules, serial, strings
+from bblove_extra_collect import Review, numeric_count, object_at, pii_rules, serial, strings
 from bblove_committee_release import PATTERNS
 from bblove_law_all import budget_reason, now, save, write_raw
 from bblove_storage import strict_json
@@ -88,7 +88,8 @@ def field(row, key):
 
 
 def catalog_row(row):
-    values = [field(row, key) for key in ('발효일자', '관보게제일자', '조약구분명')]
+    values = [field(row, '발효일자'), field(row, '관보게제일자') or field(row, '관보게재일자'),
+              field(row, '조약구분명')]
     if any(len(value) > 128 or pii_rules(value) for value in values):
         raise ValueError('TREATY_LIST_FIELD_INVALID')
     return values
@@ -115,6 +116,22 @@ def attachment_list(row, key):
     if isinstance(value, str):
         value = [value]
     return [item for item in value if isinstance(item, str) and item.strip()] if isinstance(value, list) else []
+
+
+def review_fields(doc, sid):
+    record = language_record(doc, sid)
+    # Normalization drops malformed attachments. Never accept a partial parse.
+    files = next(iter(doc.values())).get('첨부파일', {})
+    if not isinstance(files, dict):
+        raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
+    for key in ('첨부파일명', '첨부파일링크'):
+        value = files.get(key, [])
+        if not isinstance(value, str) and not (
+                isinstance(value, list) and all(isinstance(item, str) for item in value)):
+            raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
+    attachments = record['attachments']
+    fields = [value for key, value in record.items() if key not in ('root', 'attachments')]
+    return fields + [' '.join(attachments['names']), ' '.join(attachments['links'])]
 
 
 def language_record(doc, sid):
@@ -330,7 +347,7 @@ class TreatyCheckpoint:
             self.catalog['pending'] = pending
             self.save_catalog()
         queries = pending['queries']
-        if not queries and pending.get('restart'):
+        if not queries and (pending.get('restart') or pending.get('candidate')):
             pending['day'] = day.isoformat()
         for query in QUERIES:
             entry = queries.get(query, {'total': None, 'ids': {}})
@@ -367,19 +384,23 @@ class TreatyCheckpoint:
         empty = not ids or any(totals.get(q) and not e['total'] for q, e in queries.items())
         reduced = len(ids) * 10 < len(self.ids) * 9
         prior = pending.get('candidate', {})
-        confirmed = (all(e['total'] for e in queries.values()) and prior.get('ids') == sorted(ids)
-                     and prior['day'] < pending['day'])
-        if empty or (reduced and not confirmed):
-            if not empty and all(e['total'] for e in queries.values()):
-                pending['candidate'] = dict(day=day.isoformat(), ids=sorted(ids))
+        observed = {q: e['total'] for q, e in queries.items()}
+        confirmed = (prior.get('ids') == sorted(ids) and prior['day'] < pending['day']
+                     and (not empty or prior.get('totals') == observed))
+        if not ids or ((empty or reduced) and not confirmed):
+            if ids:
+                pending['candidate'] = dict(day=day.isoformat(), ids=sorted(ids), totals=observed)
             else:
                 pending.pop('candidate', None)
             pending['queries'] = {}
             self.save_catalog()
             if path := os.getenv('GITHUB_STEP_SUMMARY'):
                 with open(path, 'a') as stream:
-                    print('조약 검색 결과 없음' if empty else '조약 목록 감소 재확인 대기', file=stream)
+                    print('조약 검색 결과 없음' if empty else f'조약 목록 감소 재확인 대기 {len(self.ids)-len(ids)}', file=stream)
             raise ValueError('TREATY_LIST_TOTAL_MISMATCH')
+        if path := os.getenv('GITHUB_STEP_SUMMARY'):
+            with open(path, 'a') as stream:
+                print('trty removed', len(self.ids.keys() - ids.keys()), 'added', len(ids.keys() - self.ids.keys()), file=stream)
         # A same-day migration can change an edition without changing the raw path.
         # Invalidate those receipts only after all new list rows have been checked.
         for sid in ids.keys() & self.ids.keys():
@@ -441,7 +462,40 @@ class TreatyCheckpoint:
             del self.errors[sid]
         save(self.errors_path, self.errors)
 
-    def fetch_details(self, client):
+    def review_received(self, client, day, attempts=None):
+        review = Review(self.out, day)
+        if day.weekday() != REFRESH_WEEKDAY:
+            review.report('trty', 0)
+            return
+        queue = []
+        for sid, row in self.ids.items():
+            for lang, status in self.statuses(sid).items():
+                path = self.raw_path(sid, lang)
+                key = f'{sid}/{path.name}'
+                if status == 'SUCCESS' and review.due(key, row[3]):
+                    queue.append((review.dates.get(key, row[3]), sid, lang, key))
+        remaining = len(queue)
+        for _, sid, lang, key in sorted(queue):
+            if review.state['calls'] >= 100 or review.state['streak'] >= 10:
+                break
+            params = {'target': 'trty', 'ID': sid, 'chrClsCd': LANGUAGES[lang]}
+            if not review.check(client, key, self.raw_path(sid, lang), params,
+                                lambda doc: review_fields(doc, sid), attempts):
+                break
+            remaining -= 1
+        review.report('trty', remaining)
+
+    def fetch_details(self, client, *, defer_review=False):
+        day = now().date()
+        review = Review(self.out, day)
+        try:
+            self._fetch_details(client, review)
+        finally:
+            review.save()
+        if not defer_review:
+            self.review_received(client, day)
+
+    def _fetch_details(self, client, review):
         for sid in sorted(self.ids, key=int):
             for lang, status in self.statuses(sid).items():
                 previous = self.outcomes(sid).get(lang, {})
@@ -486,6 +540,7 @@ class TreatyCheckpoint:
                     self.record(sid, lang, {'status': 'WITHHELD'})
                 else:
                     write_raw(path, raw)
+                    review.dates[f"{sid}/{path.name}"] = day.isoformat()
                     if retry:
                         self.clear_failure(sid, lang)
 
