@@ -130,7 +130,8 @@ def review_fields(doc, sid):
                 isinstance(value, list) and all(isinstance(item, str) for item in value)):
             raise ValueError('EXTRA_DETAIL_FIELDS_EMPTY')
     attachments = record['attachments']
-    return [record['body'], ' '.join(attachments['names']), ' '.join(attachments['links'])]
+    fields = [value for key, value in record.items() if key not in ('root', 'attachments')]
+    return fields + [' '.join(attachments['names']), ' '.join(attachments['links'])]
 
 
 def language_record(doc, sid):

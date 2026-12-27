@@ -161,6 +161,35 @@ class ReviewIntegrity(unittest.TestCase):
             ec.review_received(Client(), {target: cp}, day + timedelta(days=28))
             self.assertEqual(cp.read('1')[1]['date'], '2026-11-02')
 
+    def test_treaty_metadata_loss_records_check_date(self):
+        cp = treaty.TreatyCheckpoint(self.cache)
+        cp.ids = {'1': ['20200101', '20191231', '양자', '2026-12-05']}
+        path = cp.raw_path('1', 'ko')
+        original = treaty.treaty('1', 'body')
+        original[treaty.ROOT]['조약기본정보'].update(발효일자='20200101', 관보게재일자='20191231')
+        extra.law.save(path, original)
+        before = path.read_bytes()
+        key = f'1/{path.name}'
+        day = date(2027, 1, 2)
+
+        class Client:
+            def get(self, *args, **kwargs):
+                return None, json.dumps(response).encode()
+
+        for block in ('조약기본정보', '추가정보'):
+            for field in original[treaty.ROOT][block]:
+                if field == '조약일련번호':
+                    continue
+                with self.subTest(field=field):
+                    response = json.loads(before)
+                    response[treaty.ROOT][block][field] = ' '
+                    cp.review_received(Client(), day)
+                    review = ec.Review(cp.out, day)
+                    self.assertEqual(review.state['failures'], {'BODY_LOSS': 1})
+                    self.assertEqual(review.dates[key], day.isoformat())
+                    self.assertEqual(path.read_bytes(), before)
+                    day += timedelta(weeks=4)
+
     def test_treaty_attachment_loss_records_check_date(self):
         cp = treaty.TreatyCheckpoint(self.cache)
         early = '2026-12-05'
