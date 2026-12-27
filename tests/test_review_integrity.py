@@ -141,7 +141,27 @@ class ReviewIntegrity(unittest.TestCase):
             self.assertEqual(row['list_date_invalid'], 1)
             self.assertEqual(sum(row['list_date_shapes'].values()), 1)
 
-    def test_treaty_attachment_loss_keeps_receipt_due(self):
+    def test_review_protects_readable_detail_dates(self):
+        day = date(2026, 12, 31)
+        for target in ('expc', 'detc'):
+            field = ec.SCHEMAS[target].detail_date
+            self.seed(self.cache, target, {'1': '2026-12-01'})
+            cp = ec.Checkpoint(self.cache, target)
+            before = cp.raw_path('1').read_bytes()
+
+            class Client:
+                def get(self, *args, **kwargs):
+                    return None, extra.raw_bytes(extra.detail(target, '1', **{field: value}))
+
+            value = '2026.13.40'
+            ec.review_received(Client(), {target: cp}, day)
+            self.assertEqual(cp.raw_path('1').read_bytes(), before)
+            self.assertEqual(ec.Review(cp.out, day).state['failures'], {'BODY_LOSS': 1})
+            value = '20261102'
+            ec.review_received(Client(), {target: cp}, day + timedelta(days=28))
+            self.assertEqual(cp.read('1')[1]['date'], '2026-11-02')
+
+    def test_treaty_attachment_loss_records_check_date(self):
         cp = treaty.TreatyCheckpoint(self.cache)
         early = '2026-12-05'
         cp.ids = {'1': ['20200101', '20191231', '양자', early]}
@@ -160,15 +180,17 @@ class ReviewIntegrity(unittest.TestCase):
 
         for week, response in enumerate((None, {'첨부파일명': 'a.pdf'}, dict(files, 첨부파일명=[' ']),
                                          dict(files, 첨부파일링크=['new', 1]), 42)):
-            day = date(2027, 1, 2) + timedelta(weeks=week)
+            day = date(2027, 1, 2) + timedelta(weeks=4 * week)
             cp.review_received(Client(), day)
             cp.review_received(Client(), day)
             review = ec.Review(cp.out, day)
             self.assertEqual(review.state['failures'], {'BODY_LOSS': 1})
-            self.assertEqual(review.dates[key], early)
+            self.assertEqual(review.dates[key], day.isoformat())
+            self.assertNotIn('deferred', review.state)
+            self.assertFalse(ec.Review(cp.out, day + timedelta(days=27)).due(key))
             self.assertEqual(path.read_bytes(), before)
         response = {'첨부파일명': 'b.pdf', '첨부파일링크': ['new']}
-        day += timedelta(weeks=1)
+        day += timedelta(weeks=4)
         cp.review_received(Client(), day)
         self.assertEqual(ec.Review(cp.out, day).dates[key], day.isoformat())
         self.assertEqual(json.loads(path.read_bytes())[treaty.ROOT]['첨부파일'], response)

@@ -354,8 +354,8 @@ class Review:
             raise ValueError('EXTRA_CHECKPOINT_INVALID')
         for checked in self.dates.values():
             canonical_day(checked)
+        self.state.pop('deferred', None)
         if self.state.get('day') != self.day:
-            self.state.pop('deferred', None)
             self.state.update(day=self.day, calls=0, changed=0, failures={}, streak=0)
         if any(type(self.state.get(key)) is not int or self.state[key] < 0
                for key in ('calls', 'changed', 'streak')):
@@ -397,11 +397,7 @@ class Review:
                 self.save()
                 return False
             reason = 'BODY_LOSS' if str(exc) == 'EXTRA_DETAIL_FIELDS_EMPTY' else 'REQUEST_OR_VALIDATION'
-        # A partial treaty must remain due on the next collection day.
-        if reason == 'BODY_LOSS' and params['target'] == 'trty':
-            state.setdefault('deferred', []).append(key)
-        else:
-            self.dates[key] = self.day
+        self.dates[key] = self.day
         state['streak'] = state['streak'] + 1 if reason else 0
         if reason:
             failures = state['failures']
@@ -446,6 +442,11 @@ def review_queue(catalogs, day, *, schedule=False):
     return reviews, left, sorted(queue)
 
 
+def review_fields(doc, target, sid):
+    record = normalize(doc, target, sid)
+    return (*record['body'].values(), record['date'] or '')
+
+
 def review_received(client, catalogs, day, attempts=None):
     reviews, left, queue = review_queue(catalogs, day)
     remaining = Counter(target for *_, target, sid in queue)
@@ -457,7 +458,7 @@ def review_received(client, catalogs, day, attempts=None):
             continue
         params = {'target': target, 'ID': sid}
         if not review.check(client, sid, catalogs[target].raw_path(sid), params,
-                            lambda doc: normalize(doc, target, sid)['body'].values(), attempts):
+                            lambda doc: review_fields(doc, target, sid), attempts):
             break
         remaining[target] -= 1
         left -= 1

@@ -467,12 +467,11 @@ class TreatyCheckpoint:
             review.report('trty', 0)
             return
         queue = []
-        deferred = set(review.state.get('deferred', []))
         for sid, row in self.ids.items():
             for lang, status in self.statuses(sid).items():
                 path = self.raw_path(sid, lang)
                 key = f'{sid}/{path.name}'
-                if status == 'SUCCESS' and key not in deferred and review.due(key, row[3]):
+                if status == 'SUCCESS' and review.due(key, row[3]):
                     queue.append((review.dates.get(key, row[3]), sid, lang, key))
         remaining = len(queue)
         for _, sid, lang, key in sorted(queue):
